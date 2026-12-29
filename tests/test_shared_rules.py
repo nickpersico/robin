@@ -35,6 +35,7 @@ from flask.testing import FlaskClient  # noqa: E402
 from app import create_app  # noqa: E402
 from app.extensions import db  # noqa: E402
 from app.models.assignment_log import AssignmentLog  # noqa: E402
+from app.models.error_log import ErrorLog  # noqa: E402
 from app.models.lead_list import LeadList, STATUS_ACTIVE, STATUS_PAUSED  # noqa: E402
 from app.models.rotation import Rotation, RotationMember  # noqa: E402
 from app.models.user import User  # noqa: E402
@@ -90,7 +91,7 @@ class WebTestCase(unittest.TestCase):
         self.addCleanup(ctx.pop)
         self.addCleanup(db.session.remove)
         db.create_all()
-        for model in (AssignmentLog, LeadList, RotationMember, Rotation, User):
+        for model in (AssignmentLog, LeadList, RotationMember, Rotation, ErrorLog, User):
             db.session.query(model).delete()
         db.session.commit()
 
