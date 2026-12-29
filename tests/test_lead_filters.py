@@ -174,6 +174,27 @@ class TranslateTest(unittest.TestCase):
         self.refused({"filter_type": "has_related", "related_object_type": ["contact"], "related_filters": [
             {"filter_type": "has_related", "related_object_type": ["call"], "related_filters": []}]}, "from a contact")
         self.refused("nope", "filter_type")
+        for name, use in (("primary_email", "contact_email"), ("phone", "contact_phone")):
+            self.refused({"filter_type": "has_related", "related_object_type": ["contact"], "related_filters": [
+                {"filter_type": "exists", "field": name, "is_set": True}]}, use)
+
+    def test_refuses_dates_with_parts_that_would_be_ignored(self):
+        for moment, word in (({"moment_type": "now", "direction": "past", "offset": {"days": 7}}, "offset"),
+                             ({"moment_type": "start_of", "range": "today", "offset": {"days": 7}}, "offset"),
+                             ({"moment_type": "offset_from_range", "range": "today", "which": "start",
+                               "direction": "past", "offset": {}, "which_day_end": "end"}, "which_day_end")):
+            self.refused({"filter_type": "date_range", "field": "created_at", "on_or_after": moment}, word)
+
+    def test_wrong_kinds_of_value_are_refused_clearly(self):
+        for bad in ({"filter_type": ["and"]}, {"filter_type": {}},
+                    {"filter_type": "has_related", "related_object_type": [["call"]], "related_filters": []},
+                    {"filter_type": "has_nested", "nested_object_type": {}, "filters": []},
+                    {"filter_type": "date_range", "field": "created_at", "before": {"moment_type": []}},
+                    {"filter_type": "term", "field": "x", "values": [{}]}):
+            self.refused(bad, "filter")
+        for bad in ({"type": ["and"]}, field("name", {"type": []}), {"type": "and", "queries": "x"}):
+            with self.assertRaises(ValidationError):
+                lead_filters.from_query(bad)
 
     def test_names_the_part_that_is_wrong(self):
         self.refused({"filter_type": "and", "filters": [
@@ -187,7 +208,7 @@ class TranslateTest(unittest.TestCase):
             deep = {"filter_type": "not", "filter": deep}
         self.refused(deep, "nested too deeply")
         with self.assertRaises(ValidationError):
-            lead_filters.from_filters([{"filter_type": "exists", "field": "name", "is_set": True}] * 500)
+            lead_filters.from_filters([{"filter_type": "exists", "field": "name", "is_set": True}] * 501)
 
 
 class SearchFormatTest(unittest.TestCase):
@@ -199,6 +220,15 @@ class SearchFormatTest(unittest.TestCase):
                       {"query": expected, "limit": None, "sort": []}):
             self.assertEqual(lead_filters.from_filters(given), expected)
         self.assertEqual(lead_filters.from_filters([self.name]), expected)
+
+    def test_nested_and_groups_become_one_list(self):
+        nested = {"type": "and", "queries": [LEAD, {"type": "and", "queries": [
+            self.name, {"type": "and", "queries": []}, {"type": "and", "queries": [self.name]}]}]}
+        self.assertEqual(lead_filters.from_query(nested)["queries"], [LEAD, self.name, self.name])
+        related = {"type": "has_related", "this_object_type": "lead", "related_object_type": "contact",
+                   "related_query": {"type": "and", "queries": []}}
+        self.assertEqual(lead_filters.from_query(related)["queries"], [LEAD, related])
+        self.assertEqual(lead_filters.describe(lead_filters.from_query(related)), "has a related contact")
 
     def test_a_negated_group_stays_whole(self):
         group = {"type": "and", "negate": True, "queries": [self.name, self.name]}
@@ -212,6 +242,12 @@ class SearchFormatTest(unittest.TestCase):
               "related_query": me}, "who is looking"),
             ({"type": "has_related", "this_object_type": "lead", "related_object_type": "contact", "limit": 3}, "limit"),
             ({"type": "mystery"}, "mystery"),
+            ({"type": "and", "queries": [LEAD, {"type": "object_type", "object_type": "contact"}]}, "contact records"),
+            (field("title", {"type": "exists"}, "contact"), "about a contact"),
+            ({"type": "has_related", "this_object_type": "contact", "related_object_type": "lead"}, "about a contact"),
+            (field("user_id", {"type": "reference", "reference_type": "user", "object_ids": ["CURRENT_USER"]}),
+             "who is looking"),
+            ({"type": "or", "queries": []}, "empty"),
             (field("date_created", {"type": "moment_range", "after": "2026-01-01"}), "after"),
             ({}, "None"), ([], "object"),
         ):
@@ -229,17 +265,27 @@ class SearchFormatTest(unittest.TestCase):
                 "moment_type": "offset_from_now", "direction": "past", "offset": {"days": 1}}}])
         self.assertEqual(
             lead_filters.describe(query, {"stat_a": "New", "cf_o": "Owner"}),
-            'lead status id is New or stat_b AND NOT (Owner is set) AND has a related address where address state '
-            'is exactly "CA" AND lead date created is on or after 1 day before now (from the start of the day)')
+            'lead status id is New or stat_b AND NOT (Owner is set) AND has a related address where (address state '
+            'is exactly "CA") AND lead date created is on or after 1 day before now (from the start of the day)')
         self.assertEqual(lead_filters.describe(lead_filters.from_filters([])), "every lead")
+
+        def related(kind, *filters):
+            return lead_filters.describe(lead_filters.from_filters([
+                {"filter_type": "has_related", "related_object_type": [kind], "related_filters": list(filters)}]))
+        self.assertEqual(related("task", {"filter_type": "text", "field": "text", "text": "demo"}),
+                         'has a related task where (task text contains the words "demo")')
+        value = {"filter_type": "number_range", "field": "value", "gte": 100000}
+        won = {"filter_type": "term", "field": "status_type", "values": ["won"]}
+        self.assertEqual(related("opportunity", value, won), "has a related opportunity where (opportunity value "
+                         'is at least 100000 (in cents) AND opportunity status type is "won")')
 
 
 class FakeClose:
     """Holds 100 leads. ``counts`` maps a field name to how many of them have it."""
     counts = {"name": 100, "rare": 7}
 
-    def __init__(self, view=None):
-        self.view = view
+    def __init__(self, view=None, **views):
+        self.view, self.views = view, views
 
     def find_leads(self, query, limit=0):
         named = [q["field"]["field_name"] for q in lead_filters.conditions(query)]
@@ -249,9 +295,10 @@ class FakeClose:
         return total, [{"id": "lead_a", "display_name": "Acme", "date_created": "2026-01-01"}][:limit]
 
     def get_smart_view(self, smart_view_id):
-        if self.view is None:
+        found = self.views.get(smart_view_id, self.view)
+        if found is None:
             raise CloseAPIError("missing", 404)
-        return self.view
+        return found
 
 
 class PreviewTest(unittest.TestCase):
@@ -270,7 +317,51 @@ class PreviewTest(unittest.TestCase):
     def test_points_out_filters_that_do_nothing(self):
         self.assertTrue(self.preview()["matches_every_lead"])
         self.assertTrue(self.preview(self.name)["matches_every_lead"])
-        self.assertEqual(self.preview(self.name, self.rare)["parts_that_exclude_nothing"], ["lead name is set"])
+        found = self.preview(self.name, self.rare)
+        self.assertEqual((found["parts_that_exclude_nothing"], found["parts_not_checked"]), (["lead name is set"], []))
+        nested = self.preview({"filter_type": "and", "filters": [self.name, self.rare]})
+        self.assertEqual(nested["parts_that_exclude_nothing"], ["lead name is set"])
+        self.assertEqual(len(self.preview(*[self.rare] * 7)["parts_not_checked"]), 2)
+
+    def test_a_failed_part_check_keeps_the_preview(self):
+        class Tired(FakeClose):
+            calls = 0
+
+            def find_leads(self, query, limit=0):
+                self.calls += 1
+                if self.calls > 4:
+                    raise CloseAPIError("slow down", 429)
+                return super().find_leads(query, limit)
+        query, _ = filter_preview.load_filter(Tired(), [self.rare, self.rare])
+        found = filter_preview.preview(Tired(), query)
+        self.assertEqual((found["matches_now"], len(found["parts_not_checked"])), (7, 1))
+
+    def test_smart_views_inside_filters_are_copied(self):
+        rare = field("rare", {"type": "exists"})
+
+        def view(query, **extra):
+            return {"type": "lead", "name": "V", "is_user_dependent": None, "s_query": {"query": query}, **extra}
+
+        def uses(view_id):
+            return {"type": "saved_search", "saved_search_id": view_id}
+
+        def load(close, view_id="save_a"):
+            return filter_preview.load_filter(close, [
+                {"filter_type": "not", "filter": {"filter_type": "saved_search", "saved_search_ids": [view_id]}}])
+        close = FakeClose(save_a=view(uses("save_b")), save_b=view(rare))
+        query, notes = load(close)
+        self.assertNotIn("saved_search", str(query))
+        self.assertIn("NOT", lead_filters.describe(query))
+        self.assertIn("rare", str(query))
+        self.assertEqual(len(notes), 1)
+
+        me = field("user_id", {"type": "current_user"})
+        for close, word in ((FakeClose(save_a=view(me)), "who is looking"),
+                            (FakeClose(save_a=view(rare, s_query=None)), "older search format"),
+                            (FakeClose(save_a=view(uses("save_a"))), "refers back to itself"),
+                            (FakeClose(save_a=view(rare, type="contact")), "list leads")):
+            with self.assertRaisesRegex(ValidationError, word):
+                load(close)
 
     def test_passes_on_why_close_refused(self):
         with self.assertRaisesRegex(ValidationError, "no field bad"):

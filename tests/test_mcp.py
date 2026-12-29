@@ -51,9 +51,6 @@ class FakeClose:
     def __init__(self, user=None, time_limit=None):
         self.user = user
 
-    def _ensure_fresh_token(self):
-        pass
-
     def get_me(self):
         return {}
 
@@ -107,10 +104,9 @@ class McpTestCase(unittest.TestCase):
         self.foreign_list = self._list("Secret list", self.foreign_group)
         db.session.commit()
 
-        for target in ("app.mcp.runner.CloseClient", "app.services.assignment_engine.CloseClient"):
-            patcher = mock.patch(target, FakeClose)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = mock.patch("app.mcp.runner.CloseClient", FakeClose)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         with mock.patch.dict(_app.config, MCP_ENABLED=True, PUBLIC_URL="https://robin.test"):
             self.endpoint = McpEndpoint(_app)
         patcher = mock.patch.dict(_app.config, MCP_ENABLED=True, PUBLIC_URL="https://robin.test")
@@ -189,12 +185,17 @@ class McpTestCase(unittest.TestCase):
         async def go():
             async with self.endpoint.running():
                 return await self.send(*args, **kwargs)
-        with mock.patch.object(runner, "_threads", runner.anyio.CapacityLimiter(2)):
-            result = asyncio.run(go())
+        result = self.run_async(go())
         # The SDK's session manager can only be started once.
         self.endpoint = McpEndpoint(_app)
         db.session.expire_all()
         return result
+
+    def run_async(self, coroutine):
+        """Run on a new event loop, with limiters that belong to it."""
+        with mock.patch.multiple(runner, _threads=runner.anyio.CapacityLimiter(2),
+                                 _identity_threads=runner.anyio.CapacityLimiter(2)):
+            return asyncio.run(coroutine)
 
     def rpc(self, method, params=None, token=None):
         status, _, text = self.request(
@@ -261,7 +262,7 @@ class AccessTest(McpTestCase):
                         "params": {"name": "list_groups", "arguments": {}}}
                 return await asyncio.gather(*(
                     self.send(body, token) for _ in range(10) for token in (self.ann_token, self.eve_token)))
-        answers = [json.loads(text)["result"]["structuredContent"]["groups"] for _, _, text in asyncio.run(go())]
+        answers = [json.loads(text)["result"]["structuredContent"]["groups"] for _, _, text in self.run_async(go())]
         self.assertEqual([[g["name"] for g in a] for a in answers], [["SDRs"], ["Secret group"]] * 10)
 
     def test_off_switch(self):
@@ -274,6 +275,53 @@ class AccessTest(McpTestCase):
             self.call("list_groups")
             self.assertIn("2 calls a minute", self.call("list_groups"))
             self.assertIn("groups", self.call("list_groups", self.eve_token))
+        self.assertEqual(McpToolCall.query.count(), 3)  # refused calls aren't recorded
+
+    def test_slow_calls_do_not_hold_up_other_people(self):
+        db.session.commit()
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "list_close_options", "arguments": {"kind": "teammates"}}}
+        started = {}
+
+        async def timed(name, *args):
+            result = await self.send(*args)
+            started[name] = time.monotonic() - begun
+            return json.loads(result[2])["result"]
+
+        async def go():
+            async with self.endpoint.running():
+                busy = [asyncio.create_task(timed(f"slow{i}", call, self.ann_token)) for i in range(14)]
+                await asyncio.sleep(0.05)
+                await timed("eve", self.ping, self.eve_token)
+                return await asyncio.gather(*busy)
+
+        def slow(_self):
+            time.sleep(0.2)
+            return []
+        begun = time.monotonic()
+        with mock.patch.object(FakeClose, "get_active_org_members", slow):
+            answers = self.run_async(go())
+        self.assertLess(started["eve"], 0.2)
+        busy = [a["content"][0]["text"] for a in answers if a.get("isError")]
+        self.assertEqual(len(busy), 2)  # 2 at once and 10 in line
+        self.assertIn("still working", busy[0])
+        self.assertEqual(runner._slots, {})
+
+    def test_advice_matches_the_problem_with_close(self):
+        for error, sign_in in ((CloseAPIError("GET /me/ failed", 401), True),
+                               (CloseAPIError("Token refresh failed: HTTP 400", 400), True),
+                               (CloseAPIError("Access token expired and no refresh token available."), True),
+                               (CloseAPIError("Token refresh failed: ConnectTimeout"), False),
+                               (CloseAPIError("Token refresh failed: HTTP 503", 503), False),
+                               (CloseAPIError("Database is read-only; skipping token refresh"), False),
+                               (CloseAPIError("GET /x/ failed", 403), False)):
+            self.assertEqual("sign in" in runner.close_problem(error), sign_in, str(error))
+
+    def test_open_streams_are_off(self):
+        status, _, text = self.request(
+            {"jsonrpc": "2.0", "id": 1, "method": "subscriptions/listen", "params": {}}, self.ann_token,
+            {"mcp-protocol-version": "2026-07-28"})
+        self.assertIn("error", json.loads(text))
 
     def test_calls_are_recorded(self):
         self.call("get_group", group_id=self.group.id)
@@ -334,7 +382,7 @@ class ReadToolsTest(McpTestCase):
         self.group.current_index = 1
         group = self.call("get_group", group_id=self.group.id)
         self.assertEqual(group["next_up"]["close_user_id"], "user_b")
-        self.assertEqual([(m["close_user_id"], m["leads_received"]) for m in group["members"]],
+        self.assertEqual([(m["close_user_id"], m["leads_since_added"]) for m in group["members"]],
                          [("user_a", 2), ("user_b", 0)])
         self.assertEqual([ll["name"] for ll in group["lead_lists"]], ["Demos"])
 
@@ -396,6 +444,8 @@ class ReadToolsTest(McpTestCase):
         self.assertIsNone(entry["assigned_to"])
         self.assertIsNone(entry["group"])
         self.assertIn("cursor", self.call("search_activity", cursor="!!"))
+        self.assertIn("not a name", self.call("search_activity", person_id="Bo"))
+        self.assertEqual(self.call("search_activity", lead="%")["entries"], [])
 
     def test_days_follow_the_time_zone(self):
         self.log("Late", datetime(2026, 5, 2, 3))  # still May 1 in New York
@@ -417,8 +467,19 @@ class ReadToolsTest(McpTestCase):
         self.assertEqual(people["total"], {"leads_assigned": 3, "workflows_triggered": 1})
         lists = self.call("summarize_activity", group_by="lead_list", **dates)["by_lead_list"]
         self.assertEqual([(ll["name"], ll["workflows_triggered"]) for ll in lists], [("Demos", 0), ("Nurture", 1)])
-        self.assertEqual(len(self.call("summarize_activity", group_by="group", **dates)["by_group"]), 1)
+        by_group = self.call("summarize_activity", group_by="group", **dates)["by_group"]
+        self.assertEqual([(g["name"], g["leads_assigned"], g["workflows_triggered"]) for g in by_group],
+                         [("SDRs", 3, 0), (None, 0, 1)])
         self.assertEqual(self.call("summarize_activity", group_by="day")["total"]["leads_assigned"], 0)
+
+    def test_long_results_say_so(self):
+        with mock.patch("app.mcp.read_tools.MAX_LISTED", 1):
+            found = self.call("list_lead_lists")
+        self.assertEqual(len(found["lead_lists"]), 1)
+        self.assertIn("1 of 2", found["note"])
+
+    def test_the_first_days_of_the_calendar(self):
+        self.assertIsInstance(self.call("summarize_activity", group_by="person", end_date="0001-01-03"), dict)
 
     def test_bad_dates(self):
         for args in ({"start_date": "2026-05-02", "end_date": "2026-05-01"},
@@ -432,6 +493,9 @@ class CloseTimeLimitTest(unittest.TestCase):
     def test_gives_up_instead_of_waiting_out_a_long_rate_limit(self):
         busy = mock.Mock(status_code=429, ok=False, headers={"Retry-After": "20"}, text="")
         user = mock.Mock(token_expires_at=None, access_token="x")
+        spent = CloseClient(user, time_limit=0)
+        with _app.app_context(), self.assertRaisesRegex(CloseAPIError, "out of time"):
+            spent.get_me()
         with _app.app_context(), mock.patch("app.services.close_api.requests.request", return_value=busy) as send:
             started = time.monotonic()
             with self.assertRaises(CloseAPIError):

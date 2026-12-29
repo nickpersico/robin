@@ -11,12 +11,13 @@ from mcp.types import Icon
 
 from ..services import oauth
 from .read_tools import add_read_tools
-from .runner import current_grant_id, in_app_thread
+from .runner import check_identity, current_grant_id
 
 MAX_BODY_BYTES = 256 * 1024
 
-# Websites that may call /mcp from a browser. Apps that aren't websites don't
-# send an Origin, so this doesn't limit them.
+# A request that names any other website is refused. Most apps call from a
+# server and name none. This doesn't let a page's own script call /mcp, because
+# Robin sends no CORS headers.
 ALLOWED_ORIGINS = ["https://claude.ai", "https://claude.com", "https://chatgpt.com",
                    "http://localhost:*", "http://127.0.0.1:*"]
 
@@ -46,6 +47,8 @@ class McpEndpoint:
             "robin", title="Robin", instructions=INSTRUCTIONS, website_url=public_url,
             icons=[Icon(src=public_url + "/static/img/robin-logo.png", mime_type="image/png")],
             log_level=None,
+            # Robin sends no updates, and open streams would hold up a restart.
+            subscriptions=False,
         )
         add_read_tools(server, flask_app)
         self._sdk = server.streamable_http_app(
@@ -63,7 +66,7 @@ class McpEndpoint:
             yield
 
     async def __call__(self, scope, receive, send):
-        grant_id, challenge = await in_app_thread(self.flask_app, _identify, _bearer(scope))
+        grant_id, challenge = await check_identity(self.flask_app, _identify, _bearer(scope))
         if grant_id is None:
             await _ask_to_sign_in(send, challenge)
             return

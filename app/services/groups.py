@@ -6,6 +6,8 @@ Nothing here knows about HTTP: callers pass plain values and turn a
 """
 from typing import List, Optional
 
+from sqlalchemy.orm import selectinload
+
 from ..extensions import db
 from ..models.assignment_log import AssignmentLog
 from ..models.lead_list import LeadList
@@ -16,7 +18,8 @@ from .errors import ValidationError
 def list_groups(close_org_id: str, newest_first: bool = False) -> List[Rotation]:
     """The org's Groups, by name unless ``newest_first``."""
     order = Rotation.created_at.desc() if newest_first else Rotation.name
-    return Rotation.query.filter_by(close_org_id=close_org_id).order_by(order).all()
+    return (Rotation.query.options(selectinload(Rotation.members))
+            .filter_by(close_org_id=close_org_id).order_by(order).all())
 
 
 def get_group(close_org_id: str, group_id: str) -> Optional[Rotation]:

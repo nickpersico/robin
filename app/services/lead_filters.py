@@ -16,7 +16,7 @@ from datetime import date, datetime, timezone
 
 from .errors import ValidationError
 
-MAX_CONDITIONS = 200
+MAX_CONDITIONS = 500
 MAX_DEPTH = 12
 
 # Close's MCP name -> search API name, where they differ.
@@ -28,8 +28,15 @@ _OBJECT_TYPES = {
 }
 _FIELDS = {"created_at": "date_created", "updated_at": "date_updated"}
 _FIELDS_BY_TYPE = {("opportunity", "close_at"): "date_won", ("contact", "timezone_id"): "timezone"}
-# MCP fields with no search API name that Robin knows of.
-_UNSUPPORTED_FIELDS = {("lead", "timezone_id"), ("contact_phone", "timezone_id")}
+# MCP fields with no search API name that Robin knows of, and what to use instead.
+_UNSUPPORTED_FIELDS = {
+    ("lead", "timezone_id"): "Use a contact's timezone_id.",
+    ("contact_phone", "timezone_id"): "Use a contact's timezone_id.",
+    **{("contact", name): "Use has_nested with contact_email and its email field."
+       for name in ("email", "primary_email")},
+    **{("contact", name): "Use has_nested with contact_phone and its phone field."
+       for name in ("phone", "primary_phone")},
+}
 
 # What a lead can be related to directly, and what is reached through its contacts.
 _ON_LEAD = re.compile(r"(activity|task)\.[a-z_]+|contact|opportunity|address|custom_object")
@@ -85,16 +92,27 @@ def from_query(query) -> dict:
     """Check a search API query (or a whole exported search) and limit it to leads."""
     if isinstance(query, dict) and "query" in query and "type" not in query:
         query = query["query"]
-    _check(query, "filter", 1, [0])
-    if query["type"] == "and" and not query.get("negate"):
-        parts = query.get("queries", [])
-    else:
-        parts = [query]
-    kinds = [p["object_type"] for p in parts if p["type"] == "object_type" and not p.get("negate")]
-    if any(kind != "lead" for kind in kinds):
-        raise FilterError("filter", f"finds {kinds[0]} records. Robin needs a filter that finds leads.")
+    parts = _flat(query)
+    for part in parts:
+        if isinstance(part, dict) and part.get("type") == "object_type" and not part.get("negate") \
+                and part.get("object_type") != "lead":
+            raise FilterError("filter", f"finds {part.get('object_type')} records. "
+                                        "Robin needs a filter that finds leads.")
+    count = [0]
+    for i, part in enumerate(parts):
+        _check(part, f"filter[{i}]", "lead", 1, count)
     parts = [p for p in parts if p["type"] != "object_type" or p.get("negate")]
     return {"type": "and", "queries": [{"type": "object_type", "object_type": "lead"}, *parts]}
+
+
+def _flat(query, depth=1):
+    """The parts of nested "and" groups as one list, so each can be checked alone."""
+    if not isinstance(query, dict) or query.get("type") != "and" or query.get("negate"):
+        return [query]
+    _keys(query, set(), {"queries", "negate"}, "filter")
+    if not isinstance(query.get("queries", []), list) or depth > MAX_DEPTH:
+        raise FilterError("filter", "has a group that isn't a list, or is nested too deeply.")
+    return [part for q in query.get("queries", []) for part in _flat(q, depth + 1)]
 
 
 def conditions(query) -> list:
@@ -102,15 +120,26 @@ def conditions(query) -> list:
     return query["queries"][1:]
 
 
-def smart_view_ids(query) -> list:
-    """Smart Views that the query refers to, wherever they appear."""
-    found = []
-    for node in _walk(query):
-        if node["type"] == "saved_search":
-            found.append(node["saved_search_id"])
-        elif node["type"] == "any_of_saved_search":
-            found += node["saved_search_ids"]
-    return list(dict.fromkeys(found))
+def copy_smart_views(query, load) -> dict:
+    """
+    Replace each reference to a Smart View with the query ``load(id)`` returns.
+    Lead checks run as another teammate, who may not be able to see it.
+    """
+    def copy(q, on_lead):
+        if q["type"] in ("saved_search", "any_of_saved_search"):
+            if not on_lead:
+                raise FilterError("filter", "uses a Smart View of related records. "
+                                            "Send that Smart View's own filters instead.")
+            ids = q.get("saved_search_ids") or [q["saved_search_id"]]
+            found = _any([load(i) for i in ids])
+            return _negate(found) if q.get("negate") else found
+        q = dict(q)
+        if "queries" in q:
+            q["queries"] = [copy(part, on_lead) for part in q["queries"]]
+        if q.get("related_query"):
+            q["related_query"] = copy(q["related_query"], False)
+        return q
+    return from_query(copy(query, True))
 
 
 def referenced_ids(query) -> set:
@@ -132,9 +161,9 @@ def _translate(f, this, where, depth):
     if depth > MAX_DEPTH:
         raise FilterError(where, "is nested too deeply.")
     kind = f.get("filter_type")
-    allowed = _ARGUMENTS.get(kind)
+    allowed = _ARGUMENTS.get(kind) if isinstance(kind, str) else None
     if allowed is None:
-        reason = _REFUSED.get(kind, "isn't a filter type Robin knows.")
+        reason = _REFUSED.get(str(kind), "isn't a filter type Robin knows.")
         raise FilterError(where, f"{kind!r} {reason}")
     where = f"{where} ({kind}{' on ' + str(f['field']) if f.get('field') else ''})"
     unknown = set(f) - allowed - {"filter_type"}
@@ -149,7 +178,7 @@ def _translate(f, this, where, depth):
         return _negate(_translate(f.get("filter"), this, f"{where}.filter", depth + 1))
     if kind == "has_related":
         types = _list(f, "related_object_type", where)
-        return _any([_related(this, _OBJECT_TYPES.get(t, t), f.get("related_filters"), where, depth) for t in types])
+        return _any([_related(this, _OBJECT_TYPES.get(str(t), t), f.get("related_filters"), where, depth) for t in types])
     if kind == "has_nested":
         return _related(this, f.get("nested_object_type"), f.get("filters"), where, depth)
     if kind == "saved_search":
@@ -233,7 +262,7 @@ def _field(name, this, where):
     if custom:
         return {"type": "custom_field", "custom_field_id": custom.group(1)}
     if (this, name) in _UNSUPPORTED_FIELDS:
-        raise FilterError(where, "Robin can't filter on this field here. Try the contact's timezone_id.")
+        raise FilterError(where, f"Robin can't filter on this field here. {_UNSUPPORTED_FIELDS[this, name]}")
     name = _FIELDS_BY_TYPE.get((this, name)) or _FIELDS.get(name, name)
     return {"type": "regular_field", "object_type": this, "field_name": name}
 
@@ -253,13 +282,13 @@ def _reference_type(ids, this, where):
 
 
 def _related(this, related, filters, where, depth):
-    if not isinstance(filters, list):
-        raise FilterError(where, "needs a list of filters for the related records.")
+    if not isinstance(filters, list) or not isinstance(related, str):
+        raise FilterError(where, "needs a type of related record and a list of filters for it.")
     if this == "lead" and related in _ON_CONTACT:
         inner = _related("contact", related, filters, where, depth)
         return {"type": "has_related", "this_object_type": "lead", "related_object_type": "contact",
                 "related_query": inner}
-    direct = (this == "lead" and isinstance(related, str) and _ON_LEAD.fullmatch(related)) or (
+    direct = (this == "lead" and _ON_LEAD.fullmatch(related)) or (
         this == "contact" and related in _ON_CONTACT)
     if not direct:
         raise FilterError(where, f"Robin can't look up {related!r} records from a {this}. "
@@ -277,6 +306,12 @@ def _bounds(f, where):
 
 def _moment(m, where):
     kind = m.get("moment_type") if isinstance(m, dict) else None
+    allowed = _MOMENT_ARGUMENTS.get(kind) if isinstance(kind, str) else None
+    if allowed is None:
+        raise FilterError(where, f"{kind!r} isn't a kind of date Robin knows.")
+    unknown = set(m) - allowed - {"moment_type"}
+    if unknown:
+        raise FilterError(where, f"{kind} doesn't take {', '.join(sorted(map(str, unknown)))}.")
     if kind == "now":
         return {"type": "now"}
     if kind == "fixed":
@@ -289,10 +324,15 @@ def _moment(m, where):
         if any(offset[u] for u in ("years", "months", "weeks", "days")):
             moment["which_day_end"] = m.get("which_day_end", "start")
         return moment
-    if kind == "offset_from_range":
-        return {"type": "offset", "direction": m.get("direction"), "offset": _offset(m, where),
-                "moment": _edge(m.get("range"), m.get("which"))}
-    raise FilterError(where, f"{kind!r} isn't a kind of date Robin knows.")
+    return {"type": "offset", "direction": m.get("direction"), "offset": _offset(m, where),
+            "moment": _edge(m.get("range"), m.get("which"))}
+
+
+_MOMENT_ARGUMENTS = {
+    "now": set(), "fixed": {"value"}, "start_of": {"range"}, "end_of": {"range"},
+    "offset_from_now": {"direction", "offset", "which_day_end"},
+    "offset_from_range": {"direction", "offset", "range", "which"},
+}
 
 
 def _offset(m, where):
@@ -339,15 +379,15 @@ def _list(f, key, where):
 
 # ── Checking a search API query ──────────────────────────────────────────────
 
-def _check(q, where, depth, count):
-    """Raise unless every part of ``q`` is one Robin knows Close understands."""
+def _check(q, where, this, depth, count):
+    """Raise unless every part of ``q``, a filter on ``this`` type, is one Robin knows Close understands."""
     if not isinstance(q, dict):
         raise FilterError(where, "must be an object with a type.")
     count[0] += 1
     if depth > MAX_DEPTH or count[0] > MAX_CONDITIONS:
         raise FilterError(where, "the filter is too large.")
     kind = q.get("type")
-    if kind not in _QUERY_KEYS:
+    if not isinstance(kind, str) or kind not in _QUERY_KEYS:
         raise FilterError(where, f"{kind!r} isn't a filter type Robin knows.")
     required, optional = _QUERY_KEYS[kind]
     _keys(q, required, optional | {"negate"}, where)
@@ -355,16 +395,19 @@ def _check(q, where, depth, count):
         raise FilterError(where, "negate must be true or false.")
 
     if kind in ("and", "or"):
-        if not isinstance(q["queries"], list) or (not q["queries"] and depth > 1):
+        if not isinstance(q["queries"], list) or not q["queries"]:
             raise FilterError(where, f"an empty {kind!r} group has no meaning.")
         for i, part in enumerate(q["queries"]):
-            _check(part, f"{where}.queries[{i}]", depth + 1, count)
+            _check(part, f"{where}.queries[{i}]", this, depth + 1, count)
     elif kind == "has_related":
         _names(where, q["this_object_type"], q["related_object_type"])
-        if q.get("related_query") is not None:
-            _check(q["related_query"], f"{where}.{q['related_object_type']}", depth + 1, count)
+        _same_type(q["this_object_type"], this, where)
+        related = q.get("related_query")
+        # Close treats an empty group here as "any related record".
+        if related is not None and related != {"type": "and", "queries": []}:
+            _check(related, f"{where}.{q['related_object_type']}", q["related_object_type"], depth + 1, count)
     elif kind == "field_condition":
-        _check_field(q["field"], where)
+        _check_field(q["field"], this, where)
         _check_condition(q["condition"], where)
     elif kind == "text":
         _check_text(q["mode"], [q["value"]], where)
@@ -411,7 +454,12 @@ _MOMENT_KEYS = {
 }
 
 
-def _check_field(field, where):
+def _same_type(given, this, where):
+    if given != this:
+        raise FilterError(where, f"is about a {given}, but this part of the filter is about a {this}.")
+
+
+def _check_field(field, this, where):
     kind = field.get("type") if isinstance(field, dict) else None
     if kind == "custom_field":
         _keys(field, {"custom_field_id"}, set(), where)
@@ -419,6 +467,7 @@ def _check_field(field, where):
     elif kind == "regular_field":
         _keys(field, {"object_type", "field_name"}, set(), where)
         _names(where, field["object_type"], field["field_name"])
+        _same_type(field["object_type"], this, where)
     else:
         raise FilterError(where, f"{kind!r} isn't a kind of field Robin knows.")
 
@@ -429,7 +478,7 @@ def _check_condition(c, where):
         raise FilterError(where, _ME)
     if kind == "local_time":
         raise FilterError(where, _CHANGES_BY_HOUR)
-    if kind not in _CONDITION_KEYS:
+    if not isinstance(kind, str) or kind not in _CONDITION_KEYS:
         raise FilterError(where, f"{kind!r} isn't a condition Robin knows.")
     _keys(c, *_CONDITION_KEYS[kind], where)
     if kind == "text":
@@ -443,6 +492,8 @@ def _check_condition(c, where):
     elif kind == "reference":
         _names(where, c["reference_type"])
         _ids(c["object_ids"], where)
+        if "CURRENT_USER" in c["object_ids"]:
+            raise FilterError(where, _ME)
     elif kind == "boolean" and not isinstance(c["value"], bool):
         raise FilterError(where, "value must be true or false.")
     elif kind in ("number", "multiple_numbers", "number_range"):
@@ -471,7 +522,7 @@ def _check_bounds(q, where):
 
 def _check_moment(m, where, depth):
     kind = m.get("type") if isinstance(m, dict) else None
-    if kind not in _MOMENT_KEYS or depth > 3:
+    if not isinstance(kind, str) or kind not in _MOMENT_KEYS or depth > 3:
         raise FilterError(where, f"{kind!r} isn't a kind of date Robin knows.")
     _keys(m, *_MOMENT_KEYS[kind], where)
     if kind.startswith("fixed"):
@@ -543,16 +594,23 @@ def describe(query, names=None) -> str:
     return " AND ".join(_say(q, names or {}) for q in conditions(query)) or "every lead"
 
 
+_CENTS = {"value", "expected_value", "annualized_value", "annualized_expected_value"}
+
+
 def _say(q, names):
     kind = q["type"]
     if kind in ("and", "or"):
         words = "(" + f" {kind.upper()} ".join(_say(p, names) for p in q["queries"]) + ")"
     elif kind == "field_condition":
         words = f"{_say_field(q['field'], names)} {_say_condition(q['condition'], names)}"
+        if q["field"].get("field_name") in _CENTS and q["field"]["object_type"] == "opportunity":
+            words += " (in cents)"
     elif kind == "has_related":
         words = f"has a related {_plain(q['related_object_type'])}"
-        if q.get("related_query"):
-            words += f" where {_say(q['related_query'], names)}"
+        if q.get("related_query") and q["related_query"] != {"type": "and", "queries": []}:
+            inner = _say(q["related_query"], names)
+            words += f" where {inner}" if inner.startswith("(") and q["related_query"].get("queries") \
+                else f" where ({inner})"
     elif kind == "text":
         words = f"any text {_say_text(q['mode'], [q['value']])}"
     elif kind == "in_status":
@@ -638,4 +696,6 @@ def _say_moment(m):
 
 
 def _plain(name):
+    if name == "task.lead":
+        return "task"
     return name.split(".")[-1].replace("_", " ").replace("-", " ") if not name.startswith("status.") else "status"

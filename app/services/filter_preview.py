@@ -17,6 +17,7 @@ EXAMPLES = 10
 RECENT = timedelta(days=7)
 # Each part checked on its own is another request to Close.
 MAX_PARTS_CHECKED = 5
+MAX_SMART_VIEWS = 5
 EVERY_LEAD = {"type": "and", "queries": [{"type": "object_type", "object_type": "lead"}]}
 
 
@@ -27,34 +28,34 @@ def load_filter(close, filters=None, smart_view_id=None):
     """
     if (filters is None) == (not smart_view_id):
         raise ValidationError("Send either filters or a Smart View, not both.")
-    notes = []
-    if smart_view_id:
-        view = _smart_view(close, smart_view_id)
-        if view.get("type") != "lead":
-            raise ValidationError("That Smart View doesn't list leads. Choose one that does.")
-        search = view.get("s_query")
-        if not search:
-            raise ValidationError(
-                "That Smart View uses Close's older search format. Open it in Close, save it again, then retry.")
-        query = lead_filters.from_query(search)
-        notes.append("This is a copy of the Smart View. Later changes to the Smart View won't change it.")
-        if search.get("results_limit"):
-            notes.append("The Smart View has a limit on results, which Robin doesn't use.")
-    else:
-        query = lead_filters.from_filters(filters)
+    copied, limited = [], [False]
 
-    referenced = lead_filters.smart_view_ids(query)
-    if len(referenced) > 10:
-        raise ValidationError("The filter refers to more than 10 Smart Views.")
-    for other_id in referenced:
-        _smart_view(close, other_id)
-    if referenced:
-        notes.append("The filter refers to a Smart View, so later changes to that Smart View will change it.")
+    def load(view_id, inside=()):
+        """A Smart View's query, with any Smart Views it uses copied into it."""
+        if view_id in inside:
+            raise ValidationError("That Smart View refers back to itself.")
+        copied.append(view_id)
+        if len(copied) > MAX_SMART_VIEWS:
+            raise ValidationError(f"The filter uses more than {MAX_SMART_VIEWS} Smart Views.")
+        search = _smart_view_search(close, view_id)
+        return copy(lead_filters.from_query(search), search, (*inside, view_id))
+
+    def copy(query, source, inside=()):
+        limited[0] = limited[0] or (isinstance(source, dict) and bool(source.get("results_limit")))
+        return lead_filters.copy_smart_views(query, lambda view_id: load(view_id, inside))
+
+    query = load(smart_view_id) if smart_view_id else copy(lead_filters.from_filters(filters), filters)
+    notes = []
+    if copied:
+        notes.append("This uses a copy of the Smart View's filter. Later changes to the Smart View won't change it.")
+    if limited[0]:
+        notes.append("The search has a limit on results, which Robin doesn't use.")
     return query, notes
 
 
 def preview(close, query) -> dict:
     """Ask Close what a checked query matches."""
+    parts = lead_filters.conditions(query)
     try:
         total, leads = close.find_leads(query, EXAMPLES)
     except CloseAPIError as e:
@@ -67,12 +68,14 @@ def preview(close, query) -> dict:
                               f"Close said: {reason}") from e
     everyone, _ = close.find_leads(EVERY_LEAD)
     recent, _ = close.find_leads(_inject_date_filter(query, datetime.utcnow() - RECENT))
+    idle, unchecked = _idle_parts(close, parts, everyone)
     return {
         "matches_now": total,
         "created_in_last_7_days": recent,
         "all_leads": everyone,
         "matches_every_lead": matches_every_lead(query, total, everyone),
-        "parts_that_exclude_nothing": _idle_parts(close, query, everyone),
+        "parts_that_exclude_nothing": idle,
+        "parts_not_checked": unchecked,
         "examples": leads,
     }
 
@@ -81,20 +84,24 @@ def matches_every_lead(query, total, everyone) -> bool:
     return not lead_filters.conditions(query) or (everyone > 0 and total >= everyone)
 
 
-def _idle_parts(close, query, everyone):
+def _idle_parts(close, parts, everyone):
     """
-    Describe parts that match every lead when used alone. That is either
-    harmless or a sign that Close didn't understand them.
+    Return ``(parts that match every lead when used alone, parts not checked)``
+    in plain words. The first is either harmless or a sign that Close didn't
+    understand them. Best effort: the preview is still useful without it.
     """
-    parts = lead_filters.conditions(query)
+    alone = [{"type": "and", "queries": [*EVERY_LEAD["queries"], part]} for part in parts]
     if len(parts) < 2 or not everyone:
-        return []
-    idle = []
-    for part in parts[:MAX_PARTS_CHECKED]:
-        alone = {"type": "and", "queries": [*EVERY_LEAD["queries"], part]}
-        if close.find_leads(alone)[0] >= everyone:
-            idle.append(alone)
-    return [lead_filters.describe(q) for q in idle]
+        return [], []
+    idle, checked = [], 0
+    try:
+        for query in alone[:MAX_PARTS_CHECKED]:
+            if close.find_leads(query)[0] >= everyone:
+                idle.append(query)
+            checked += 1
+    except CloseAPIError as e:
+        logger.info("Stopped checking filter parts: %s", e)
+    return [lead_filters.describe(q) for q in idle], [lead_filters.describe(q) for q in alone[checked:]]
 
 
 def names_for(close, query) -> dict:
@@ -116,7 +123,8 @@ def names_for(close, query) -> dict:
     return names
 
 
-def _smart_view(close, smart_view_id):
+def _smart_view_search(close, smart_view_id) -> dict:
+    """What a Smart View searches for, in Close's search API format."""
     if not re.fullmatch(r"save_[A-Za-z0-9]+", smart_view_id):
         raise ValidationError("That isn't a Smart View ID. Use list_close_options to find it.")
     try:
@@ -129,4 +137,9 @@ def _smart_view(close, smart_view_id):
         raise ValidationError(
             f"The Smart View \"{view.get('name')}\" depends on who is looking, such as \"my leads\". "
             "Robin checks leads with a teammate's connection, so choose one that names people instead.")
-    return view
+    if view.get("type") != "lead":
+        raise ValidationError(f"The Smart View \"{view.get('name')}\" doesn't list leads. Choose one that does.")
+    if not view.get("s_query"):
+        raise ValidationError(f"The Smart View \"{view.get('name')}\" uses Close's older search format. "
+                              "Open it in Close, save it again, then retry.")
+    return view["s_query"]

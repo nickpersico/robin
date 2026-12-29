@@ -49,7 +49,7 @@ def activity_query(
     if search:
         query = query.filter(
             db.or_(
-                AssignmentLog.close_lead_name.ilike(f"%{search}%"),
+                AssignmentLog.close_lead_name.icontains(search, autoescape=True),
                 AssignmentLog.close_lead_id == search,
             )
         )

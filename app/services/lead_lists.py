@@ -8,8 +8,11 @@ import json
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from sqlalchemy.orm import defer, selectinload
+
 from ..extensions import db
 from ..models.lead_list import LeadList, STATUS_ACTIVE, STATUS_PAUSED, TYPE_ONGOING
+from ..models.rotation import Rotation
 from .assignment_engine import _list_org_id, seed_queue
 from .errors import ValidationError
 from .groups import list_groups
@@ -41,7 +44,12 @@ class CloseOptions:
 def list_lead_lists(close_org_id: str, newest_first: bool = False) -> List[LeadList]:
     """The org's Lead Lists, by name unless ``newest_first``."""
     order = LeadList.created_at.desc() if newest_first else LeadList.name
-    return LeadList.query.filter(LeadList.close_org_id == close_org_id).order_by(order).all()
+    return (
+        LeadList.query
+        # seeded_lead_ids can hold thousands of IDs that only lead checks need.
+        .options(selectinload(LeadList.rotation).selectinload(Rotation.members),
+                 defer(LeadList.seeded_lead_ids))
+        .filter(LeadList.close_org_id == close_org_id).order_by(order).all())
 
 
 def get_lead_list(close_org_id: str, lead_list_id: str) -> Optional[LeadList]:

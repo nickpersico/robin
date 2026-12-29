@@ -8,6 +8,7 @@ import inspect
 import logging
 import time
 from collections import deque
+from contextlib import asynccontextmanager
 
 import anyio
 import anyio.to_thread
@@ -23,34 +24,49 @@ from ..services.errors import ValidationError
 
 logger = logging.getLogger(__name__)
 
-# How many MCP requests may use the database at once. The website has 4 threads
-# and the lead check has 1; together they must leave some of SQLAlchemy's 15
-# connections free, because a few steps need a second one.
-MCP_THREADS = 4
+# How many tools may run at once, and how many tokens may be checked at once.
+# They are separate so that tools waiting on Close can't stop others signing in.
+# With the website's 4 threads and the lead check that is 10 database
+# connections. SQLAlchemy allows 15, and a token refresh briefly needs a second.
+MCP_THREADS = 3
 _threads = anyio.CapacityLimiter(MCP_THREADS)
+IDENTITY_THREADS = 2
+_identity_threads = anyio.CapacityLimiter(IDENTITY_THREADS)
 
+# Per connection, so one busy app can't take every thread.
 CALLS_PER_MINUTE = 60
+CALLS_AT_ONCE = 2
+CALLS_IN_LINE = 10
+LONGEST_WAIT = 30
 
-# The longest a tool waits for one answer from Close, in seconds.
-CLOSE_TIME_LIMIT = 15
+# The longest a tool spends on Close in total, in seconds.
+CLOSE_TIME_LIMIT = 25
 
 # The connection behind the current request, set by the endpoint.
 current_grant_id = contextvars.ContextVar("current_grant_id")
 
 # When each connection made its recent calls. Robin runs as one process.
 _recent_calls = {}
+# Connections with calls under way: ``{grant_id: [limiter, how many calls]}``.
+# Both are only touched on the event loop, so they need no lock.
+_slots = {}
 
 
 class ToolRefused(Exception):
     """The call can't be done as asked. The message tells the app what to do."""
 
 
-async def in_app_thread(app, fn, *args):
+async def check_identity(app, fn, *args):
+    """Run a quick token check, without waiting behind tools."""
+    return await _in_app_thread(app, _identity_threads, fn, *args)
+
+
+async def _in_app_thread(app, limiter, fn, *args):
     """Run blocking ``fn`` in a worker thread, inside Flask's app context."""
     def run():
         with app.app_context():
             return fn(*args)
-    return await anyio.to_thread.run_sync(run, limiter=_threads)
+    return await anyio.to_thread.run_sync(run, limiter=limiter)
 
 
 def add_tool(server, app, fn, title, record=None):
@@ -60,7 +76,11 @@ def add_tool(server, app, fn, title, record=None):
     """
     @functools.wraps(fn)
     async def call(**arguments):
-        return await in_app_thread(app, _run, fn, arguments, record, current_grant_id.get())
+        grant_id = current_grant_id.get()
+        # Not recorded, so that a looping app can't fill the call record.
+        _check_rate(grant_id)
+        async with _slot(grant_id):
+            return await _in_app_thread(app, _threads, _run, fn, arguments, record, grant_id)
 
     server.add_tool(
         call, title=title, description=inspect.cleandoc(fn.__doc__), structured_output=True,
@@ -68,6 +88,30 @@ def add_tool(server, app, fn, title, record=None):
             title=title, read_only_hint=True, destructive_hint=False,
             idempotent_hint=True, open_world_hint=False),
     )
+
+
+@asynccontextmanager
+async def _slot(grant_id):
+    """Wait for this connection's turn to run a tool."""
+    slot = _slots.setdefault(grant_id, [anyio.CapacityLimiter(CALLS_AT_ONCE), 0])
+    if slot[1] >= CALLS_AT_ONCE + CALLS_IN_LINE:
+        raise ToolError("Robin is still working on this app's earlier calls. Wait for them to finish.")
+    slot[1] += 1
+    try:
+        # Each call is its own borrower, even if the SDK runs several in one task.
+        me = object()
+        with anyio.move_on_after(LONGEST_WAIT):
+            await slot[0].acquire_on_behalf_of(me)
+        if me not in slot[0].statistics().borrowers:
+            raise ToolError("Robin is busy right now. Try again in a minute.")
+        try:
+            yield
+        finally:
+            slot[0].release_on_behalf_of(me)
+    finally:
+        slot[1] -= 1
+        if not slot[1]:
+            _slots.pop(grant_id, None)
 
 
 def _run(fn, arguments, record, grant_id):
@@ -81,7 +125,6 @@ def _run(fn, arguments, record, grant_id):
     g.mcp_grant, g.mcp_user = grant, grant.user
     org_id = grant.user.close_org_id
     try:
-        _check_rate(grant_id)
         result = fn(**arguments)
         outcome = OUTCOME_OK
         return result
@@ -102,7 +145,7 @@ def _check_rate(grant_id):
     while calls and now - calls[0] > 60:
         calls.popleft()
     if len(calls) >= CALLS_PER_MINUTE:
-        raise ToolRefused(
+        raise ToolError(
             f"Robin allows {CALLS_PER_MINUTE} calls a minute. "
             f"Try again in {int(60 - (now - calls[0])) + 1} seconds.")
     calls.append(now)
@@ -114,10 +157,15 @@ def _check_rate(grant_id):
 def close_problem(error):
     if error.status_code == 429:
         return "Close is limiting requests right now. Try again in a minute."
-    if error.status_code in (401, 403) or "refresh" in str(error).lower():
+    # A failed refresh is only the person's problem if Close turned it down.
+    # Timeouts, outages and a read-only database pass on their own.
+    refused_refresh = error.status_code == 400 and str(error).startswith("Token refresh")
+    if error.status_code == 401 or refused_refresh or "no refresh token" in str(error):
         return ("Robin can't reach Close with this person's account. "
                 "Ask them to sign in to Robin again, then retry.")
-    return "Close didn't answer as expected. Try again in a moment."
+    if error.status_code == 403:
+        return "This person's Close account isn't allowed to see that."
+    return "Close didn't answer as expected, or took too long. Try again in a moment."
 
 
 def _record(grant_id, org_id, tool, record_id, outcome, started):
