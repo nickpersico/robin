@@ -9,7 +9,7 @@ import base64
 import binascii
 from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Literal, Optional, Union
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field
@@ -19,7 +19,7 @@ from ..extensions import db
 from ..models.assignment_log import AssignmentLog
 from ..models.lead_list import STATUS_ACTIVE, LeadList
 from ..models.rotation import Rotation
-from ..services import activity, groups, lead_lists, oauth
+from ..services import activity, filter_preview, groups, lead_filters, lead_lists, oauth
 from ..services.assignment_engine import _get_org_client
 from ..services.close_api import CloseAPIError
 from .runner import ToolRefused, add_tool, close_client, close_problem, grant, user
@@ -48,6 +48,7 @@ def add_read_tools(server, app):
     add_tool(server, app, list_lead_lists, "List Lead Lists")
     add_tool(server, app, get_lead_list, "Get Lead List", record="lead_list_id")
     add_tool(server, app, list_close_options, "List Close options")
+    add_tool(server, app, preview_lead_filter, "Preview lead filter")
     add_tool(server, app, search_activity, "Search activity")
     add_tool(server, app, summarize_activity, "Summarize activity")
 
@@ -249,15 +250,16 @@ def _actions(ll):
 # ── Setup choices ────────────────────────────────────────────────────────────
 
 def list_close_options(
-    kind: Annotated[Literal["teammates", "assignment_fields", "workflows"], Field(description=(
+    kind: Annotated[Literal["teammates", "assignment_fields", "workflows", "smart_views"], Field(description=(
         "teammates: active Close users, who can be Group members. "
         "assignment_fields: lead Custom Fields that can hold an assigned person. "
-        "workflows: active Workflows that Robin can trigger."))],
+        "workflows: active Workflows that Robin can trigger. "
+        "smart_views: Smart Views of leads, which can become a lead filter unless they depend on the viewer."))],
     search: Search = None,
 ) -> dict:
     """
     List what Close offers for setting up Robin. Use it to find the ID of a
-    teammate, an assignment field or a Workflow by name.
+    teammate, an assignment field, a Workflow or a Smart View by name.
     """
     close = close_client()
     if kind == "teammates":
@@ -265,11 +267,59 @@ def list_close_options(
                    for p in close.get_active_org_members()]
     elif kind == "assignment_fields":
         options = close.get_user_custom_fields()
-    else:
+    elif kind == "workflows":
         options = close.get_workflows()
+    else:
+        options = close.get_lead_smart_views()
     wanted = (search or "").strip().lower()
     return {"kind": kind, "options": [
         o for o in options if wanted in o["name"].lower() or wanted in (o.get("email") or "").lower()]}
+
+
+# ── Lead filters ─────────────────────────────────────────────────────────────
+
+Filters = Annotated[Optional[Union[list[dict], dict]], Field(description="""\
+Filters on leads, all of which must match, in the format of the `filters` \
+argument of Close's own MCP server (list_objects). Pass on filters from there, \
+or from a Smart View it returned, unchanged. Close's search API format also works.
+Examples:
+{"filter_type": "reference", "field": "status_id", "references": ["stat_..."]}
+{"filter_type": "term", "field": "cf_...", "values": ["Inbound"]}
+{"filter_type": "exists", "field": "cf_...", "is_set": false}
+{"filter_type": "text", "field": "name", "text": "Acme"}
+{"filter_type": "number_range", "field": "num_calls", "gte": 1}
+{"filter_type": "date_range", "field": "created_at", "on_or_after": {"moment_type": "fixed", "value": "2026-01-31"}}
+{"filter_type": "has_nested", "nested_object_type": "address", "filters": [...]}
+{"filter_type": "has_related", "related_object_type": ["contact"], "related_filters": [...]}
+{"filter_type": "not", "filter": {...}}; {"filter_type": "or", "filters": [...]}
+CURRENT_USER isn't allowed: use the person's Close user ID.""")]
+SmartViewId = Annotated[Optional[str], Field(
+    description="A Smart View of leads to copy the filter from, in place of filters.")]
+
+
+def preview_lead_filter(filters: Filters = None, smart_view_id: SmartViewId = None) -> dict:
+    """
+    Show which leads a filter or Smart View matches, before using it for a Lead
+    List. Saves nothing. Returns the filter in plain words, how many leads match
+    now, how many of those were created in the last 7 days, and the newest 10.
+    A Lead List only acts on leads created after it starts, so the 7-day number
+    suggests how many leads it would handle in a week. Show the person the plain
+    words so they can check them.
+    """
+    close = close_client()
+    query, notes = filter_preview.load_filter(close, filters, smart_view_id)
+    found = filter_preview.preview(close, query)
+    if found["matches_every_lead"]:
+        notes.append("This matches every lead in the organization. Check that it's what the person wants.")
+    if found["parts_that_exclude_nothing"]:
+        notes.append("Some parts match every lead when used alone. Check their fields and values.")
+    return {
+        "filter_in_words": lead_filters.describe(query, filter_preview.names_for(close, query)),
+        **found,
+        "examples": [{"id": lead["id"], "name": lead.get("display_name"), "created_at": lead.get("date_created"),
+                      "url": f"https://app.close.com/lead/{lead['id']}/"} for lead in found["examples"]],
+        "notes": notes + ["Days in the filter start at midnight UTC."],
+    }
 
 
 # ── Activity ─────────────────────────────────────────────────────────────────

@@ -44,7 +44,7 @@ from app.services.close_api import CloseAPIError, CloseClient  # noqa: E402
 
 _app = asgi.flask_app
 READ_TOOLS = ["get_group", "get_lead_list", "get_robin_status", "list_close_options", "list_groups",
-              "list_lead_lists", "search_activity", "summarize_activity"]
+              "list_lead_lists", "preview_lead_filter", "search_activity", "summarize_activity"]
 
 
 class FakeClose:
@@ -63,6 +63,16 @@ class FakeClose:
 
     def get_user_custom_fields(self):
         return [{"id": "cf_owner", "name": "Owner"}]
+
+    def get_lead_smart_views(self):
+        return [{"id": "save_a", "name": "Hot", "depends_on_viewer": False}]
+
+    def find_leads(self, query, limit=0):
+        total = 50 if len(query["queries"]) == 1 else 4
+        return total, [{"id": "lead_a", "display_name": "Acme", "date_created": "2026-01-01"}][:limit]
+
+    def get_names(self, path):
+        return {"cf_owner": "Owner"} if path == "/custom_field/lead/" else {}
 
     def get_workflows(self):
         raise CloseAPIError("GET /sequence/ failed: HTTP 429 - secret detail", status_code=429)
@@ -350,6 +360,18 @@ class ReadToolsTest(McpTestCase):
         self.assertIn("limiting requests", message)
         self.assertNotIn("secret detail", message)
         self.assertIn("kind", self.call("list_close_options", kind="passwords"))
+
+    def test_preview_lead_filter(self):
+        found = self.call("preview_lead_filter", filters=[
+            {"filter_type": "exists", "field": "cf_owner", "is_set": False}])
+        self.assertEqual(found["filter_in_words"], "NOT (Owner is set)")
+        self.assertEqual((found["matches_now"], found["all_leads"]), (4, 50))
+        self.assertEqual(found["examples"][0]["url"], "https://app.close.com/lead/lead_a/")
+        self.assertIn("every lead", self.call("preview_lead_filter", filters=[])["notes"][0])
+        self.assertIn("who is looking", self.call("preview_lead_filter", filters=[
+            {"filter_type": "reference", "field": "cf_owner", "references": ["CURRENT_USER"]}]))
+        self.assertIn("either", self.call("preview_lead_filter"))
+        self.assertEqual(self.call("list_close_options", kind="smart_views")["options"][0]["id"], "save_a")
 
     def test_search_activity(self):
         same = datetime(2026, 5, 1, 12)
