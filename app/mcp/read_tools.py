@@ -20,13 +20,14 @@ from ..models.assignment_log import AssignmentLog
 from ..models.lead_list import STATUS_ACTIVE, LeadList
 from ..models.rotation import Rotation
 from ..services import activity, groups, lead_lists, oauth
-from ..services.assignment_engine import _get_org_client
 from ..services.close_api import CloseAPIError
 from .runner import ToolRefused, add_tool, close_client, close_problem, grant, user
 
-# A list checked less recently than this is probably stuck: checks run every 5 minutes.
+# Checks run every 5 minutes. ``last_checked_at`` is how far a list has got, not
+# when it last ran: one lead that keeps failing holds it back for up to 6 hours.
 LATE_CHECK = timedelta(minutes=15)
 MAX_RANGE_DAYS = 366
+MAX_LISTED = 200
 
 GroupId = Annotated[str, Field(description="Group ID, from list_groups.")]
 LeadListId = Annotated[str, Field(description="Lead List ID, from list_lead_lists.")]
@@ -38,7 +39,8 @@ TimeZone = Annotated[str, Field(
 OnlyGroup = Annotated[Optional[str], Field(description="Only this Group ID.")]
 OnlyLeadList = Annotated[Optional[str], Field(description="Only this Lead List ID.")]
 OnlyPerson = Annotated[Optional[str], Field(
-    description="Only leads assigned to this Close user ID, from get_group or list_close_options.")]
+    description="Only leads assigned to this Close user ID, which starts with user_. "
+                "Find it with get_group, list_close_options or summarize_activity by person.")]
 
 
 def add_read_tools(server, app):
@@ -58,8 +60,9 @@ def get_robin_status() -> dict:
     """
     Check whether Robin is working, who is signed in and what they may do.
     Use it first when someone asks "is Robin working?" or reports a problem.
-    Returns the person, their access, the Close connection, when lists were
-    last checked, and any Lead Lists that need attention.
+    Returns the person, their access, their own Close connection, how up to date
+    the Lead Lists are, and any that need attention. Lead checks may use a
+    teammate's Close connection, so theirs can work when this person's doesn't.
     """
     me, now = user(), datetime.utcnow()
     all_lists = lead_lists.list_lead_lists(me.close_org_id)
@@ -82,9 +85,8 @@ def get_robin_status() -> dict:
         },
         "close_connection": own_connection,
         "lead_checks": {
-            "can_reach_close": _get_org_client(me.close_org_id) is not None,
-            "latest_check": _utc(max(checked, default=None)),
             "how_often": "every 5 minutes",
+            "most_up_to_date_list_as_of": _utc(max(checked, default=None)),
         },
         "lead_lists": {"total": len(all_lists),
                        "active": sum(ll.status == STATUS_ACTIVE for ll in all_lists)},
@@ -97,12 +99,13 @@ def _list_problems(lead_list, now):
         return []
     problems = []
     if not lead_list.is_configured:
-        problems.append("Its setup is incomplete, so it does nothing.")
+        problems.append("Its setup is incomplete, so it may not work.")
     if lead_list.assign_enabled and lead_list.rotation and lead_list.rotation.next_member() is None:
         problems.append("Its Group has no active members, so no leads are assigned.")
     if (lead_list.last_checked_at or lead_list.created_at) < now - LATE_CHECK:
-        problems.append("It hasn't finished a check in the last 15 minutes. It may be "
-                        "catching up on many leads, or its checks may be failing.")
+        problems.append("It is more than 15 minutes behind. It may be catching up on many leads, "
+                        "retrying a lead whose action failed, or unable to reach Close. "
+                        "New leads may still be handled, so check search_activity.")
     return problems
 
 
@@ -115,7 +118,7 @@ def list_groups(search: Search = None) -> dict:
     """
     found = _named(groups.list_groups(user().close_org_id), search)
     lists, last = _group_facts([g.id for g in found])
-    return {"groups": [{
+    return _capped("groups", [{
         "id": g.id,
         "name": g.name,
         "description": g.description,
@@ -123,7 +126,7 @@ def list_groups(search: Search = None) -> dict:
         "active_members": sum(m.is_active for m in g.members),
         "lead_lists": lists.get(g.id, 0),
         "last_activity_at": _utc(last.get(g.id)),
-    } for g in found]}
+    } for g in found])
 
 
 def _group_facts(group_ids):
@@ -140,9 +143,11 @@ def _group_facts(group_ids):
 
 def get_group(group_id: GroupId) -> dict:
     """
-    Get one Group: its members in turn order, who is next up, how many leads
-    each member has received through it, and the Lead Lists that use it.
-    Inactive members are deactivated in Close, so Robin skips them.
+    Get one Group: its members in turn order, who is next up, and the Lead Lists
+    that use it. leads_since_added counts from when a member was last added, so
+    use summarize_activity to compare people fairly over the same dates.
+    Inactive members are deactivated in Close, so Robin skips them. That and
+    next_up are as of the last lead check.
     """
     group = _group(group_id)
     counts = dict(
@@ -160,7 +165,7 @@ def get_group(group_id: GroupId) -> dict:
             "close_user_id": m.close_user_id,
             "name": m.close_user_name,
             "active": m.is_active,
-            "leads_received": counts.get(m.id, 0),
+            "leads_since_added": counts.get(m.id, 0),
         } for m in group.members],
         "lead_lists": [{"id": ll.id, "name": ll.name, "status": ll.status}
                        for ll in group.lead_lists.order_by(LeadList.name)],
@@ -186,7 +191,7 @@ def list_lead_lists(
     """
     List the Lead Lists in this organization, by name. Use it to find a Lead
     List's ID or see which lists use a Group. Returns each list's status,
-    actions, Group and last check.
+    actions and Group. Leads created before up_to_date_as_of have been handled.
     """
     if group_id:
         _group(group_id)
@@ -194,19 +199,20 @@ def list_lead_lists(
         ll for ll in _named(lead_lists.list_lead_lists(user().close_org_id), search)
         if (not status or ll.status == status) and (not group_id or ll.rotation_id == group_id)
     ]
-    return {"lead_lists": [{
+    return _capped("lead_lists", [{
         "id": ll.id,
         "name": ll.name,
         "status": ll.status,
         "actions": _actions(ll),
-        "last_checked_at": _utc(ll.last_checked_at),
-    } for ll in found]}
+        "up_to_date_as_of": _utc(ll.last_checked_at),
+    } for ll in found])
 
 
 def get_lead_list(lead_list_id: LeadListId) -> dict:
     """
-    Get one Lead List's full setup: its lead filter, actions, status and last
-    check. The filter is in the format of Close's search API.
+    Get one Lead List's full setup: its lead filter, actions and status. The
+    filter is in the format of Close's search API. Leads created before
+    up_to_date_as_of have been handled.
     """
     ll = _lead_list(lead_list_id)
     return {
@@ -216,7 +222,7 @@ def get_lead_list(lead_list_id: LeadListId) -> dict:
         "status": ll.status,
         "actions": _actions(ll),
         "filter": ll.filters_json,
-        "last_checked_at": _utc(ll.last_checked_at),
+        "up_to_date_as_of": _utc(ll.last_checked_at),
         "created_at": _utc(ll.created_at),
         "problems": _list_problems(ll, datetime.utcnow()),
     }
@@ -268,8 +274,9 @@ def list_close_options(
     else:
         options = close.get_workflows()
     wanted = (search or "").strip().lower()
-    return {"kind": kind, "options": [
-        o for o in options if wanted in o["name"].lower() or wanted in (o.get("email") or "").lower()]}
+    found = [{**o, "name": o["name"] or o["id"]} for o in options]
+    found = [o for o in found if wanted in o["name"].lower() or wanted in (o.get("email") or "").lower()]
+    return {"kind": kind, **_capped("options", found)}
 
 
 # ── Activity ─────────────────────────────────────────────────────────────────
@@ -290,8 +297,9 @@ def search_activity(
     """
     Find individual assignments and Workflow triggers in the Activity Log,
     newest first. Use it for "who got this lead?" or "what happened today?".
-    For counts, use summarize_activity instead. Deleting a Lead List on Robin's
-    website also deletes its entries, so they no longer appear here.
+    For counts, use summarize_activity instead. "group" is the one the Lead List
+    uses now, which may not be the one that received the lead. Deleting a Lead
+    List or Group on Robin's website deletes its entries, so they aren't here.
     """
     start, end = _bounds(start_date, end_date, _zone(time_zone))
     query = _activity(start, end, group_id, lead_list_id, person_id, lead)
@@ -322,12 +330,15 @@ def summarize_activity(
     Count assignments and Workflow triggers by person, Group, Lead List or day.
     Use it for "who got leads this week?" and "is it even?". Without dates it
     covers the last 7 days including today. Someone who received nothing isn't
-    listed, so compare with get_group to spot them.
+    listed, so compare with get_group to spot them. Activity counts toward the
+    Group its Lead List uses now, even if that was changed later; the row with no
+    ID is for lists without one. Deleted Lead Lists and Groups aren't counted.
     """
     zone = _zone(time_zone)
     today = datetime.now(zone).date()
     end_date = end_date or max(today, start_date or today)
-    start_date = start_date or end_date - timedelta(days=6)
+    if start_date is None:
+        start_date = end_date - min(timedelta(days=6), end_date - date.min)
     start, end = _bounds(start_date, end_date, zone)
     query = _activity(start, end, group_id, lead_list_id, person_id)
 
@@ -339,9 +350,12 @@ def summarize_activity(
             "group": (Rotation.id, Rotation.name),
             "lead_list": (LeadList.id, LeadList.name),
         }[group_by]
-        # Rows with no person or Group come from lists that only trigger a Workflow.
-        counted = (
-            query.with_entities(key, func.max(name), *_COUNTS).filter(key.isnot(None)).group_by(key).all())
+        if group_by == "person":
+            # Entries that only triggered a Workflow have no person.
+            query_by = query.filter(key.isnot(None))
+        else:
+            query_by = query
+        counted = query_by.with_entities(key, func.max(name), *_COUNTS).group_by(key).all()
         rows = sorted(
             ({"id": i, "name": n, "leads_assigned": a, "workflows_triggered": w} for i, n, a, w in counted),
             key=lambda r: (-r["leads_assigned"], -r["workflows_triggered"], r["name"] or ""))
@@ -374,6 +388,8 @@ def _activity(start, end, group_id, lead_list_id, person_id, search=None):
         _group(group_id)
     if lead_list_id:
         _lead_list(lead_list_id)
+    if person_id and not person_id.startswith("user_"):
+        raise ToolRefused("person_id must be a Close user ID, which starts with user_, not a name.")
     return activity.activity_query(
         user().close_org_id, start=start, end=end,
         group_ids=[group_id] if group_id else None,
@@ -399,6 +415,14 @@ def _entry(log):
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
+
+def _capped(name, items):
+    """Results under ``name``, saying so if some were left out."""
+    if len(items) <= MAX_LISTED:
+        return {name: items}
+    return {name: items[:MAX_LISTED],
+            "note": f"Showing {MAX_LISTED} of {len(items)}. Use search to narrow them down."}
+
 
 def _named(items, search):
     wanted = (search or "").strip().lower()
