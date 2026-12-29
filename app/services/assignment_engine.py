@@ -29,6 +29,7 @@ from ..models.lead_list import LeadList, TYPE_ONGOING, STATUS_ACTIVE
 from ..models.assignment_log import AssignmentLog
 from ..models.user import User
 from .close_api import CloseClient, CloseAPIError
+from .poll_lock import lead_list_lock
 
 logger = logging.getLogger(__name__)
 
@@ -471,11 +472,26 @@ def _run_workflow_action(client, lead_list, lead_id, run_as: dict) -> dict:
 def poll_queue(lead_list_id: str) -> dict:
     """
     Poll Close for one Lead List and run its actions on any new matching leads.
+    Skips the list if another poll of it is still running.
     Must be called inside a Flask app context.
     """
+    with lead_list_lock(lead_list_id) as acquired:
+        if not acquired:
+            logger.info("LeadList %s: another check is running — skipping", lead_list_id)
+            return {"skipped": True, "reason": "already_running"}
+        return _poll_locked(lead_list_id)
+
+
+def _poll_locked(lead_list_id: str) -> dict:
+    """The poll itself. Only call while holding the list's lock."""
     lead_list = db.session.get(LeadList, lead_list_id)
     if lead_list is None:
         return {"error": "lead_list_not_found"}
+    # The caller may have loaded these rows before a previous poll finished, so
+    # re-read them: a stale checkpoint or pointer would repeat that poll's work.
+    db.session.refresh(lead_list)
+    if lead_list.rotation is not None:
+        db.session.refresh(lead_list.rotation)
     if lead_list.status != STATUS_ACTIVE:
         return {"skipped": True, "reason": "not_active"}
     if not lead_list.filters_json:
