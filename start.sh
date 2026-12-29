@@ -10,6 +10,6 @@ echo "Starting gunicorn..."
 exec gunicorn \
   --bind 0.0.0.0:8080 \
   --workers 1 \
-  --threads 4 \
+  --worker-class uvicorn_worker.UvicornWorker \
   --timeout 120 \
-  run:app
+  asgi:app
