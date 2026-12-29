@@ -18,6 +18,7 @@ from flask import current_app
 from sqlalchemy.exc import IntegrityError
 
 from ..extensions import db
+from ..models.mcp_tool_call import McpToolCall
 from ..models.oauth import (
     REGISTERED_BY_REQUEST,
     REGISTERED_BY_URL,
@@ -43,6 +44,8 @@ REFRESH_RETRY_WINDOW = timedelta(seconds=60)
 # How long a replaced refresh token is remembered, to spot someone replaying it.
 REPLACED_TOKEN_MEMORY = timedelta(days=7)
 UNUSED_REGISTRATION_LIFE = timedelta(days=7)
+# How long to keep the record of what connected apps did.
+TOOL_CALL_MEMORY = timedelta(days=90)
 
 # Hosted AI apps register clients for all their customers from a few shared servers.
 REGISTRATIONS_PER_HOUR = 100
@@ -421,7 +424,7 @@ def visible_grants(user):
 # ── Cleanup ──────────────────────────────────────────────────────────────────
 
 def purge_expired():
-    """Delete codes, tokens and registrations that can no longer be used."""
+    """Delete codes, tokens and registrations that can no longer be used, and old call records."""
     now = datetime.utcnow()
     # Keep used codes for a day, so a late second use still ends the connection.
     OAuthCode.query.filter(OAuthCode.expires_at < now - timedelta(days=1)).delete()
@@ -432,6 +435,7 @@ def purge_expired():
         ~OAuthClient.id.in_(db.session.query(OAuthGrant.client_pk)),
         ~OAuthClient.id.in_(db.session.query(OAuthCode.client_pk)),
     ).delete(synchronize_session=False)
+    McpToolCall.query.filter(McpToolCall.called_at < now - TOOL_CALL_MEMORY).delete()
     db.session.commit()
 
 
