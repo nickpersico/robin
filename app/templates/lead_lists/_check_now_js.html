@@ -113,6 +113,11 @@
           return;
         }
 
+        if (res.data.reason === 'already_running') {
+          showToast('none', 'Already checking this list.', 'Results will show here when it finishes.');
+          return;
+        }
+
         const assigned = res.data.assigned || 0;
         const errors   = res.data.errors   || 0;
 

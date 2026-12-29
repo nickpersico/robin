@@ -122,7 +122,7 @@ def create_app(config_class=Config):
             logout_user()
             flash("Your Robin access has been suspended.", "error")
             return redirect(url_for("main.index"))
-        if current_user.is_pending and endpoint in _PENDING_BLOCKED_ENDPOINTS:
+        if not current_user.can_make_changes and endpoint in _PENDING_BLOCKED_ENDPOINTS:
             flash("Your account is pending approval — you have read-only access until an admin approves you.", "warning")
             return redirect(url_for("main.index"))
 

@@ -74,6 +74,14 @@ class User(UserMixin, db.Model):
         return self.status == STATUS_ACTIVE
 
     @property
+    def can_make_changes(self):
+        """
+        Whether the user may create, edit, pause, check or delete Groups and
+        Lead Lists. Everyone else can only view them.
+        """
+        return self.is_active_user
+
+    @property
     def is_pending(self):
         return self.status == STATUS_PENDING
 
