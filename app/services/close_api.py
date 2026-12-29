@@ -154,19 +154,6 @@ def refresh_access_token(refresh_token: str) -> dict:
     return data
 
 
-def revoke_token(token: str):
-    """Revoke an access or refresh token."""
-    requests.post(
-        current_app.config["CLOSE_REVOKE_URL"],
-        data={
-            "client_id": current_app.config["CLOSE_CLIENT_ID"],
-            "client_secret": current_app.config["CLOSE_CLIENT_SECRET"],
-            "token": token,
-        },
-        timeout=_HTTP_TIMEOUT,
-    )
-
-
 def _db_is_writable() -> bool:
     """
     True only if the current DB connection can accept writes.

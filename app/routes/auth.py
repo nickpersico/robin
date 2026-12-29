@@ -18,7 +18,7 @@ from flask_login import login_user, logout_user, login_required, current_user
 from ..extensions import db
 from ..models.organization import Organization
 from ..models.user import User, ROLE_ADMIN, ROLE_MEMBER, STATUS_ACTIVE, STATUS_PENDING
-from ..services.close_api import exchange_code_for_tokens, revoke_token, CloseClient, CloseAPIError
+from ..services.close_api import exchange_code_for_tokens, CloseClient, CloseAPIError
 
 auth_bp = Blueprint("auth", __name__)
 
@@ -216,11 +216,9 @@ def switch_org(target_user_id: str):
 @auth_bp.route("/logout")
 @login_required
 def logout():
-    try:
-        if current_user.access_token:
-            revoke_token(current_user.access_token)
-    except Exception:
-        pass
-
+    """
+    End this browser session only. The Close connection stays, because Robin
+    checks the org's Lead Lists through it when nobody is signed in.
+    """
     logout_user()
     return redirect(url_for("main.index"))

@@ -19,5 +19,4 @@ class Config:
 
     CLOSE_AUTHORIZE_URL = "https://app.close.com/oauth2/authorize/"
     CLOSE_TOKEN_URL = "https://api.close.com/oauth2/token/"
-    CLOSE_REVOKE_URL = "https://api.close.com/oauth2/revoke/"
     CLOSE_API_BASE = "https://api.close.com/api/v1"
