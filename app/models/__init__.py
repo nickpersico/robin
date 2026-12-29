@@ -5,6 +5,7 @@ from .lead_list import LeadList
 from .assignment_log import AssignmentLog
 from .error_log import ErrorLog
 from .oauth import OAuthClient, OAuthCode, OAuthGrant, OAuthToken
+from .mcp_tool_call import McpToolCall
 
 __all__ = [
     "Organization",
@@ -18,4 +19,5 @@ __all__ = [
     "OAuthCode",
     "OAuthGrant",
     "OAuthToken",
+    "McpToolCall",
 ]

@@ -181,8 +181,13 @@ class CloseClient:
     the new tokens back to the User model.
     """
 
-    def __init__(self, user):
+    def __init__(self, user, time_limit: Optional[float] = None):
+        """
+        ``time_limit`` is the most seconds each request may take, including
+        waits for Close's rate limit. For callers with someone waiting.
+        """
         self.user = user
+        self.time_limit = time_limit
 
     def _ensure_fresh_token(self):
         """Refresh the access token if it's expired or about to expire."""
@@ -286,9 +291,16 @@ class CloseClient:
         self._ensure_fresh_token()
         url = f"{current_app.config['CLOSE_API_BASE']}{path}"
         kwargs.setdefault("timeout", _HTTP_TIMEOUT)
+        max_wait = _RATELIMIT_MAX_TOTAL_WAIT
+        started = time.monotonic()
+        if self.time_limit is not None:
+            max_wait = self.time_limit
         attempt = 0
         total_waited = 0.0
         while True:
+            if self.time_limit is not None:
+                left = max(self.time_limit - (time.monotonic() - started), 1.0)
+                kwargs["timeout"] = (min(_HTTP_TIMEOUT[0], left), min(_HTTP_TIMEOUT[1], left))
             try:
                 resp = requests.request(
                     method,
@@ -304,7 +316,7 @@ class CloseClient:
                 wait = _retry_after_seconds(resp)
                 # Bound the cumulative backoff so a rate-limited org can't hang
                 # a synchronous request (e.g. login) past the worker timeout.
-                if total_waited + wait > _RATELIMIT_MAX_TOTAL_WAIT:
+                if total_waited + wait > max_wait:
                     current_app.logger.warning(
                         "Close rate-limited %s %s — giving up after %.1fs total backoff",
                         method, path, total_waited,
