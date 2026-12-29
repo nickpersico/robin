@@ -170,6 +170,7 @@ def authorize():
 
     return render_template(
         "oauth/consent.html",
+        hide_nav=True,
         client=client,
         client_host=urlsplit(client.client_id).hostname if client.is_url_client else None,
         redirect_uri=redirect_uri,
@@ -208,7 +209,7 @@ def _client_url(redirect_uri, **params):
 
 def _refuse(message, return_url=None):
     return render_template(
-        "oauth/error.html", message=message, return_url=return_url,
+        "oauth/error.html", hide_nav=True, message=message, return_url=return_url,
         return_host=urlsplit(return_url).hostname if return_url else None,
     ), 400
 

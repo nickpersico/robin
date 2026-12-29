@@ -247,6 +247,8 @@ class ConsentTest(OAuthTestCase):
         self.assertIn("Unverified name", html)
         self.assertIn(CALLBACK, html)
         self.assertNotIn("checked", html)
+        self.assertNotIn('id="sidebar"', html)
+        self.assertNotIn("snitcher", html)
         self.assertEqual(response.headers["X-Frame-Options"], "DENY")
         self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
 
