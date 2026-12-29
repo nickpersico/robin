@@ -44,9 +44,11 @@
   </script>
   {% endif %}
 </head>
-<body class="{% if current_user.is_authenticated %}authenticated{% endif %}">
+{# Signed-in pages have the sidebar unless the route passes hide_nav=True. #}
+{% set show_nav = current_user.is_authenticated and not hide_nav %}
+<body class="{% if show_nav %}authenticated{% endif %}">
 
-{% if not current_user.is_authenticated %}
+{% if not show_nav %}
   {% block public_topbar %}
   <header class="public-topbar">
     <a href="{{ url_for('main.index') }}" class="public-topbar-brand">
@@ -57,7 +59,7 @@
   {% endblock %}
 {% endif %}
 
-{% if current_user.is_authenticated %}
+{% if show_nav %}
   {# ── MOBILE TOP BAR ── #}
   <div class="mobile-topbar">
     <div style="display:flex; align-items:center; gap:0.65rem;">
@@ -73,7 +75,7 @@
 
 <div class="app-layout">
 
-  {% if current_user.is_authenticated %}
+  {% if show_nav %}
   {# ── LEFT SIDEBAR ── #}
   <aside class="sidebar" id="sidebar">
     {# Brand #}
@@ -174,6 +176,10 @@
               {% endif %}
             {% endif %}
           </a>
+        {% endif %}
+        {% if config.MCP_ENABLED %}
+        <a href="{{ url_for('connected_apps.index') }}"
+           {% if request.endpoint == 'connected_apps.index' %}class="active"{% endif %}>Connected apps</a>
         {% endif %}
         <a href="{{ url_for('help.index') }}"
            {% if request.endpoint == 'help.index' %}class="active"{% endif %}>Help</a>

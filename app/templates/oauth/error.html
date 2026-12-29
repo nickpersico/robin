@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}App not connected{% endblock %}
+
+{% block content %}
+<div class="consent">
+  <div class="card">
+    <h1>This app couldn't connect</h1>
+    <p>{{ message }}</p>
+    <p class="text-muted">Go back to the app and try again. If it keeps happening, contact the app's support team.</p>
+    {% if return_url %}
+      <a href="{{ return_url }}" class="btn btn-outline" rel="noreferrer">Return to {{ return_host }}</a>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

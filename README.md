@@ -128,6 +128,8 @@ Then add a CNAME record pointing to `robin-closekit.fly.dev` and update `CLOSE_R
 | `CLOSE_CLIENT_ID` | OAuth app client ID from Close developer settings |
 | `CLOSE_CLIENT_SECRET` | OAuth app client secret |
 | `CLOSE_REDIRECT_URI` | Must exactly match the redirect URI registered in Close |
+| `PUBLIC_URL` | Where people reach Robin, with no trailing slash. Defaults to the address in `CLOSE_REDIRECT_URI` |
+| `MCP_ENABLED` | Set to `true` to let AI apps connect to Robin over MCP. Off by default |
 
 ## Tech stack
 

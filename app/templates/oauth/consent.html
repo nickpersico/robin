@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}Connect {{ client.name }}{% endblock %}
+
+{% block content %}
+<div class="consent">
+  <div class="card">
+    <h1>Connect {{ client.name }} to Robin?</h1>
+
+    {% if error %}<div class="alert alert-error" role="alert">{{ error }}</div>{% endif %}
+
+    <dl class="consent-facts">
+      <dt>App</dt>
+      <dd>
+        {{ client.name }}
+        {% if client_host %}
+          <span class="text-muted">from {{ client_host }}</span>
+        {% else %}
+          <span class="badge badge-red">Unverified name</span>
+        {% endif %}
+      </dd>
+      <dt>Sends you to</dt>
+      <dd>
+        <strong>{{ redirect_host }}</strong>
+        <div class="consent-url">{{ redirect_uri }}</div>
+      </dd>
+      <dt>Your account</dt>
+      <dd>
+        {{ current_user.full_name }} at <strong>{{ current_user.org_name }}</strong>
+        <div><a href="{{ switch_url }}">Use a different account</a></div>
+      </dd>
+    </dl>
+
+    {% if is_local %}
+      <div class="alert alert-info">
+        This app runs on your computer, so Robin can't confirm which app it is.
+        Only continue if you just started connecting it yourself.
+      </div>
+    {% elif not client_host %}
+      <div class="alert alert-info">
+        This app chose its own name, and Robin can't confirm it.
+        Only continue if you recognize <strong>{{ redirect_host }}</strong>.
+      </div>
+    {% endif %}
+
+    <form method="post" action="{{ form_action }}" id="connect-form">
+      {{ csrf_field() }}
+      <input type="hidden" name="user_id" value="{{ current_user.id }}">
+      <fieldset class="consent-choices">
+        <legend>What can this app do?</legend>
+        <label>
+          <input type="radio" name="scope" value="{{ read_scope }}" required>
+          <span>
+            <strong>Read only</strong>
+            See your team's Groups, Lead Lists and Activity Log.
+          </span>
+        </label>
+        {% if write_scope in choices %}
+        <label {% if not current_user.can_make_changes %}class="is-disabled"{% endif %}>
+          <input type="radio" name="scope" value="{{ write_scope }}" required
+                 {% if not current_user.can_make_changes %}disabled{% endif %}>
+          <span>
+            <strong>Read, write and delete</strong>
+            Also create, change and delete Groups and Lead Lists. Lead Lists can assign leads and trigger Workflows in Close.
+            {% if not current_user.can_make_changes %}
+              <em>Available after an admin approves your account.</em>
+            {% endif %}
+          </span>
+        </label>
+        {% endif %}
+      </fieldset>
+    </form>
+
+    <form method="post" action="{{ form_action }}" id="cancel-form">
+      {{ csrf_field() }}
+      <input type="hidden" name="decision" value="cancel">
+    </form>
+
+    <div class="consent-actions">
+      <button type="submit" form="connect-form" class="btn btn-primary" data-loading-text="Connecting…">Connect</button>
+      <button type="submit" form="cancel-form" class="btn btn-outline" data-loading-text="Canceling…">Cancel</button>
+    </div>
+
+    <p class="text-muted">
+      Data the app reads from Robin, such as lead names, is sent to that app.
+      You can disconnect it any time in Connected apps.
+      Robin is an independent tool and isn't an official Close product.
+    </p>
+  </div>
+</div>
+{% endblock %}

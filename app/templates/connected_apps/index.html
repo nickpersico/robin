@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}Connected apps{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <h1>Connected apps</h1>
+  <span class="text-muted">{{ current_user.org_name }}</span>
+</div>
+
+{% if grants %}
+<p class="text-muted">
+  AI apps that can use Robin{% if current_user.is_admin %} for your team{% else %} for you{% endif %}.
+  Robin disconnects an app after 60 days without use.
+</p>
+<div class="card table-scroll">
+  <table>
+    <thead>
+      <tr>
+        <th>App</th>
+        {% if current_user.is_admin %}<th>Connected by</th>{% endif %}
+        <th>Access</th>
+        <th>Connected</th>
+        <th>Last used</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for grant in grants %}
+      <tr>
+        <td>{{ grant.client.name }}</td>
+        {% if current_user.is_admin %}
+        <td>
+          {{ grant.user.full_name }}
+          {% if grant.user_id == current_user.id %}<span class="badge badge-gray">You</span>{% endif %}
+        </td>
+        {% endif %}
+        <td>{{ "Read, write and delete" if grant.includes_write else "Read only" }}</td>
+        <td class="text-muted">{{ grant.created_at.strftime('%b %d, %Y') }}</td>
+        <td class="text-muted">{{ (grant.last_used_at or grant.created_at).strftime('%b %d, %Y') }}</td>
+        <td style="text-align:right;">
+          <form method="post" action="{{ url_for('connected_apps.disconnect', grant_id=grant.id) }}">
+            {{ csrf_field() }}
+            <button type="submit" class="btn btn-outline btn-sm" data-loading-text="Disconnecting…">Disconnect</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="card" style="text-align:center; padding:3.5rem 2rem;">
+  <p style="font-size:1.1rem; font-weight:500; color:var(--text-secondary); margin:0 0 .5rem;">No connected apps yet</p>
+  <p class="text-muted" style="margin:0;">When you connect an AI app to Robin, it appears here and you can disconnect it.</p>
+</div>
+{% endif %}
+{% endblock %}

@@ -13,6 +13,7 @@ primary_region = 'iad'
 
 [env]
   FLASK_APP = 'run.py'
+  PUBLIC_URL = 'https://robin.closekit.com'
 
 [http_service]
   internal_port = 8080
