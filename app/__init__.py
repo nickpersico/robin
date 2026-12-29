@@ -31,6 +31,8 @@ def create_app(config_class=Config):
     from .routes.activity import activity_bp
     from .routes.help import help_bp
     from .routes.legal import legal_bp
+    from .routes.oauth import oauth_bp
+    from .routes.connected_apps import connected_apps_bp
 
     app.register_blueprint(main_bp)
     app.register_blueprint(auth_bp, url_prefix="/auth")
@@ -41,6 +43,8 @@ def create_app(config_class=Config):
     app.register_blueprint(activity_bp)
     app.register_blueprint(help_bp)
     app.register_blueprint(legal_bp)
+    app.register_blueprint(oauth_bp)
+    app.register_blueprint(connected_apps_bp)
 
     # ── Error handlers ───────────────────────────────────────────────────────
     # Give users a branded page instead of the bare browser error, and record
@@ -76,7 +80,10 @@ def create_app(config_class=Config):
         return render_template("errors/500.html"), 500
 
     # ── Template context ─────────────────────────────────────────────────────
+    from .csrf import csrf_field
     from .models.user import User as _User
+
+    app.jinja_env.globals["csrf_field"] = csrf_field
 
     @app.context_processor
     def inject_user_orgs():
@@ -146,6 +153,13 @@ def create_app(config_class=Config):
             id="poll_queues",
             replace_existing=True,
         )
+
+        def _purge_oauth_job():
+            from .services.oauth import purge_expired
+            with app.app_context():
+                purge_expired()
+
+        scheduler.add_job(func=_purge_oauth_job, trigger="interval", hours=6, id="purge_oauth")
         scheduler.start()
         app.logger.info("Scheduler started — polling every 5 minutes.")
 

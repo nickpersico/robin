@@ -4,6 +4,7 @@ from .rotation import Rotation, RotationMember
 from .lead_list import LeadList
 from .assignment_log import AssignmentLog
 from .error_log import ErrorLog
+from .oauth import OAuthClient, OAuthCode, OAuthGrant, OAuthToken
 
 __all__ = [
     "Organization",
@@ -13,4 +14,8 @@ __all__ = [
     "LeadList",
     "AssignmentLog",
     "ErrorLog",
+    "OAuthClient",
+    "OAuthCode",
+    "OAuthGrant",
+    "OAuthToken",
 ]

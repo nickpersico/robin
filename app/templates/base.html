@@ -175,6 +175,10 @@
             {% endif %}
           </a>
         {% endif %}
+        {% if config.MCP_ENABLED %}
+        <a href="{{ url_for('connected_apps.index') }}"
+           {% if request.endpoint == 'connected_apps.index' %}class="active"{% endif %}>Connected apps</a>
+        {% endif %}
         <a href="{{ url_for('help.index') }}"
            {% if request.endpoint == 'help.index' %}class="active"{% endif %}>Help</a>
         <a href="{{ url_for('auth.logout') }}">Sign out</a>

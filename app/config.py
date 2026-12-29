@@ -17,6 +17,15 @@ class Config:
     CLOSE_CLIENT_SECRET = os.environ.get("CLOSE_CLIENT_SECRET")
     CLOSE_REDIRECT_URI = os.environ.get("CLOSE_REDIRECT_URI")
 
+    # Where people reach Robin, with no trailing slash. Taken from the sign-in
+    # return address unless set.
+    PUBLIC_URL = (
+        os.environ.get("PUBLIC_URL")
+        or (CLOSE_REDIRECT_URI or "http://localhost:5000").split("/auth/")[0]
+    ).rstrip("/")
+    # Lets AI apps connect to Robin over MCP. Off unless set to "true".
+    MCP_ENABLED = os.environ.get("MCP_ENABLED", "").strip().lower() == "true"
+
     CLOSE_AUTHORIZE_URL = "https://app.close.com/oauth2/authorize/"
     CLOSE_TOKEN_URL = "https://api.close.com/oauth2/token/"
     CLOSE_API_BASE = "https://api.close.com/api/v1"

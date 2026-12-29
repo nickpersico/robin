@@ -910,3 +910,33 @@ tr:last-child td { border-bottom: none; }
 
 /* Wide data tables scroll inside their card instead of widening the page. */
 .table-scroll { overflow-x: auto; }
+
+
+/* --------------------------------------------------------------------------
+   Connecting an AI app (OAuth consent)
+   -------------------------------------------------------------------------- */
+.consent { max-width: 540px; margin: 2rem auto; }
+.consent h1 { font-size: 1.4rem; margin: 0 0 1.25rem; overflow-wrap: anywhere; }
+.consent-facts { margin: 0 0 1.25rem; display: grid; grid-template-columns: auto 1fr; gap: 0.75rem 1.25rem; }
+.consent-facts dt { color: var(--text-muted-dark); font-size: 0.9rem; }
+.consent-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.consent-url { color: var(--text-muted-dark); font-size: 0.8rem; }
+.consent-choices { border: 0; margin: 0 0 1.25rem; padding: 0; }
+.consent-choices legend { font-weight: 600; margin-bottom: 0.6rem; padding: 0; }
+.consent-choices label {
+  display: flex;
+  gap: 0.75rem;
+  align-items: flex-start;
+  padding: 0.8rem 1rem;
+  margin-bottom: 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-weight: 400;
+  cursor: pointer;
+}
+.consent-choices label:has(input:checked) { border-color: var(--primary); background: var(--primary-light); }
+.consent-choices label.is-disabled { opacity: 0.65; cursor: not-allowed; }
+.consent-choices input { margin-top: 0.25rem; }
+.consent-choices strong { display: block; }
+.consent-choices em { display: block; }
+.consent-actions { display: flex; gap: 0.6rem; margin-bottom: 1.25rem; }
