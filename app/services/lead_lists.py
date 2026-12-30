@@ -13,7 +13,7 @@ from sqlalchemy.orm import defer, selectinload
 from ..extensions import db
 from ..models.lead_list import LeadList, STATUS_ACTIVE, STATUS_PAUSED, TYPE_ONGOING
 from ..models.rotation import Rotation
-from .assignment_engine import _list_org_id, seed_queue
+from .assignment_engine import _list_org_id, seed_queue, start_from_now
 from .errors import ValidationError
 from .groups import list_groups
 
@@ -116,6 +116,7 @@ def create_lead_list(close_org_id: str, settings: LeadListSettings,
         status=STATUS_ACTIVE,
     )
     _apply(lead_list, settings, options)
+    start_from_now(lead_list)
     db.session.add(lead_list)
     db.session.commit()
     seed_queue(lead_list.id)
@@ -133,6 +134,8 @@ def update_lead_list(lead_list: LeadList, settings: LeadListSettings,
         lead_list.filters_json, sort_keys=True
     )
     _apply(lead_list, settings, options)
+    if filter_changed:
+        start_from_now(lead_list)
     db.session.commit()
     if filter_changed:
         seed_queue(lead_list.id)
@@ -151,6 +154,7 @@ def resume_lead_list(lead_list: LeadList) -> None:
     if lead_list.status != STATUS_PAUSED:
         raise ValidationError("Only a paused lead list can be resumed.")
     lead_list.status = STATUS_ACTIVE
+    start_from_now(lead_list)
     db.session.commit()
     seed_queue(lead_list.id)
 
