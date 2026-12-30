@@ -14,9 +14,13 @@ Called by APScheduler every 5 minutes. For each active ongoing Lead List:
          first contact.
   3. Log the event(s) in AssignmentLog (denormalized so the UI can render
      history without API calls).
+     This is saved lead by lead, so nothing done in Close is ever lost.
   4. Advance last_checked_at to the poll's start time, unless some leads still
      need another pass (backlog over the per-poll cap, or failed actions); then
      hold it back so the next poll sees them again.
+
+Lists and Groups can be edited while a poll runs. Before each lead the poll
+reads them again, and it stops if the list was paused, deleted or started again.
 """
 
 import copy
@@ -24,9 +28,12 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, List, Optional, Set, Tuple
 
+from sqlalchemy.exc import IntegrityError
+
 from ..extensions import db
 from ..models.lead_list import LeadList, TYPE_ONGOING, STATUS_ACTIVE
 from ..models.assignment_log import AssignmentLog
+from ..models.rotation import Rotation
 from ..models.user import User
 from .close_api import CloseClient, CloseAPIError
 from .poll_lock import lead_list_lock
@@ -191,7 +198,8 @@ def _parse_close_datetime(value) -> Optional[datetime]:
 def _poll_window_start(lead_list: LeadList) -> datetime:
     """Earliest date_created the next poll of this list will consider."""
     checkpoint = lead_list.last_checked_at or lead_list.created_at
-    return checkpoint - POLL_OVERLAP
+    start = checkpoint - POLL_OVERLAP
+    return max(start, lead_list.acts_from) if lead_list.acts_from else start
 
 
 def _next_checkpoint(
@@ -304,23 +312,31 @@ def find_poll_candidates(
 # Seeding
 # ---------------------------------------------------------------------------
 
+def start_from_now(lead_list: LeadList) -> None:
+    """
+    Never act on leads that exist already. Set this in the same commit that
+    starts the list or changes its filter, so no check can run in between.
+    """
+    lead_list.last_checked_at = lead_list.acts_from = datetime.utcnow()
+
+
 def seed_queue(lead_list_id: str):
     """
     (Re)start a list from "now", so the engine never acts on leads that
     existed before the list was created, resumed, or had its filter changed.
 
     Polls only look at leads created after the checkpoint (minus
-    POLL_OVERLAP), so moving the checkpoint to now excludes everything older.
-    The leads that already match inside the overlap window are snapshotted
-    into seeded_lead_ids so the next poll's overlap doesn't pick them up.
+    POLL_OVERLAP) and never before acts_from, so moving both to now excludes
+    everything older, even if the search below fails. The leads that already
+    match inside the overlap window are also snapshotted into seeded_lead_ids.
     Must be called inside a Flask app context.
     """
     lead_list = db.session.get(LeadList, lead_list_id)
     if lead_list is None or not lead_list.filters_json:
         return
 
-    now = datetime.utcnow()
-    lead_list.last_checked_at = now
+    start_from_now(lead_list)
+    now = lead_list.last_checked_at
     db.session.commit()
 
     org_id = _list_org_id(lead_list)
@@ -400,7 +416,6 @@ def _run_assign_action(client, lead_list, lead, lead_id, lead_name) -> dict:
     try:
         if lead_list.custom_field_id:
             client.assign_lead(lead_id, lead_list.custom_field_id, member.close_user_id)
-        rotation.advance()
         return {"member": member}
     except CloseAPIError as e:
         return {"error": str(e)}
@@ -469,6 +484,43 @@ def _run_workflow_action(client, lead_list, lead_id, run_as: dict) -> dict:
         return {"error": str(e)}
 
 
+def _record_actions(rotation, member, log: AssignmentLog) -> bool:
+    """
+    Save what was done for one lead right away, and move the Group on to the
+    next person. Close has already been changed, so this must not be lost if
+    someone edits the Group meanwhile. Returns False if the list is gone.
+    """
+    if member is not None:
+        member_id, group_id = log.rotation_member_id, rotation.id
+        # Read the Group again, and hold it so an edit can't land in between.
+        db.session.expire_all()
+        rotation = db.session.get(Rotation, group_id, with_for_update=True)
+        up_next = rotation.next_member() if rotation else None
+        # Only if it's still their turn: an edit or another list's check may
+        # have moved the turn on already.
+        if up_next is not None and up_next.id == member_id:
+            rotation.advance()
+        if rotation is None or all(m.id != member_id for m in rotation.members):
+            log.rotation_member_id = None  # taken out of the Group since
+    db.session.add(log)
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return False
+    return True
+
+
+def _still_running(lead_list_id: str, started_with) -> Optional[LeadList]:
+    """The list as it is now, or None if this check should stop acting for it."""
+    db.session.expire_all()
+    lead_list = db.session.get(LeadList, lead_list_id)
+    if (lead_list is None or lead_list.status != STATUS_ACTIVE
+            or (lead_list.last_checked_at, lead_list.filters_json) != started_with):
+        return None
+    return lead_list
+
+
 def poll_queue(lead_list_id: str) -> dict:
     """
     Poll Close for one Lead List and run its actions on any new matching leads.
@@ -514,6 +566,8 @@ def _poll_locked(lead_list_id: str) -> dict:
         return {"error": "no_usable_connection"}
 
     now = datetime.utcnow()
+    # If either changes while this check runs, the list was started again.
+    started_with = (lead_list.last_checked_at, lead_list.filters_json)
 
     # Sync rotation member is_active against Close's Team Management before we
     # decide who's next in the round-robin. Anyone deactivated in Close (left
@@ -530,6 +584,8 @@ def _poll_locked(lead_list_id: str) -> dict:
                     "LeadList %s: synced is_active on %d rotation member(s) from Close",
                     lead_list_id, changed,
                 )
+            # Now, so an edit to the Group never waits for the searches below.
+            db.session.commit()
         except CloseAPIError as e:
             # Non-fatal — proceed with the last-known is_active state.
             logger.warning(
@@ -549,6 +605,7 @@ def _poll_locked(lead_list_id: str) -> dict:
     assigned = workflow_triggered = skipped = errors = 0
     actions = 0          # leads we actually acted on this cycle (assign/workflow)
     capped = False       # True if we stopped early at MAX_ACTIONS_PER_POLL
+    stopped = False      # True if the list was changed under us
     sender_cache: dict = {}  # memoized run-as resolution per poll cycle
 
     # Earliest date_created among leads a later poll must see again:
@@ -574,6 +631,14 @@ def _poll_locked(lead_list_id: str) -> dict:
     for index, lead in enumerate(leads):
         lead_id = lead.get("id", "")
         lead_name = lead.get("display_name", "")
+
+        # Close calls take time, so someone may have changed the list since.
+        lead_list = _still_running(lead_list_id, started_with)
+        if lead_list is None:
+            stopped = True
+            logger.info("LeadList %s: stopped, deleted or started again during the check — stopping",
+                        lead_list_id)
+            break
 
         assign_result = None
         workflow_result = None
@@ -626,29 +691,36 @@ def _poll_locked(lead_list_id: str) -> dict:
         if member is None and not workflow_ok:
             continue
 
+        member_name = member.close_user_name if member else None
+        workflow_name = lead_list.workflow_name
         log = AssignmentLog(
             queue_id=lead_list.id,
             rotation_member_id=member.id if member else None,
             close_lead_id=lead_id,
             close_lead_name=lead_name,
             close_user_id=member.close_user_id if member else None,
-            close_user_name=member.close_user_name if member else None,
+            close_user_name=member_name,
             workflow_id=lead_list.workflow_id if workflow_ok else None,
-            workflow_name=lead_list.workflow_name if workflow_ok else None,
+            workflow_name=workflow_name if workflow_ok else None,
             workflow_subscription_id=(
                 workflow_result.get("subscription_id") if workflow_ok else None
             ),
         )
-        db.session.add(log)
+        kept = _record_actions(lead_list.rotation, member, log)
 
         if member:
             assigned += 1
             logger.info("LeadList %s: assigned lead '%s' → %s",
-                        lead_list_id, lead_name or lead_id, member.close_user_name)
+                        lead_list_id, lead_name or lead_id, member_name)
         if workflow_ok:
             workflow_triggered += 1
             logger.info("LeadList %s: triggered workflow %s for lead '%s'",
-                        lead_list_id, lead_list.workflow_name, lead_name or lead_id)
+                        lead_list_id, workflow_name, lead_name or lead_id)
+
+        if not kept:
+            stopped = True
+            logger.warning("LeadList %s: deleted while acting on lead %s — stopping", lead_list_id, lead_id)
+            break
 
         actions += 1
         if actions >= MAX_ACTIONS_PER_POLL:
@@ -663,8 +735,14 @@ def _poll_locked(lead_list_id: str) -> dict:
                 )
             break
 
-    lead_list.last_checked_at = _next_checkpoint(now, backlog_from, retry_from)
-    db.session.commit()
+    if not stopped:
+        # Leave the checkpoint alone if the list was started again meanwhile.
+        LeadList.query.filter(
+            LeadList.id == lead_list_id,
+            LeadList.last_checked_at.is_not_distinct_from(started_with[0]),
+        ).update({"last_checked_at": _next_checkpoint(now, backlog_from, retry_from)},
+                 synchronize_session=False)
+        db.session.commit()
 
     logger.info(
         "LeadList %s done — assigned: %d, workflow: %d, skipped: %d, errors: %d%s%s",
@@ -687,19 +765,21 @@ def poll_all_queues():
     Finds all active ongoing Lead Lists and polls each one.
     Must be called inside a Flask app context.
     """
-    lead_lists = (
-        LeadList.query
+    lead_list_ids = [row.id for row in (
+        db.session.query(LeadList.id)
         .filter_by(queue_type=TYPE_ONGOING, status=STATUS_ACTIVE)
         .all()
-    )
+    )]
 
-    if not lead_lists:
+    if not lead_list_ids:
         logger.debug("Scheduler: no active lead lists to poll.")
         return
 
-    logger.info("Scheduler: polling %d active lead list(s)...", len(lead_lists))
-    for lead_list in lead_lists:
+    logger.info("Scheduler: polling %d active lead list(s)...", len(lead_list_ids))
+    for lead_list_id in lead_list_ids:
         try:
-            poll_queue(lead_list.id)
+            poll_queue(lead_list_id)
         except Exception:
-            logger.exception("Scheduler: unexpected error polling lead list %s", lead_list.id)
+            # So that one list's failure doesn't stop the ones after it.
+            db.session.rollback()
+            logger.exception("Scheduler: unexpected error polling lead list %s", lead_list_id)

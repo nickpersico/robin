@@ -420,21 +420,27 @@ def create_app(config_class=Config):
 
         succeeded = 0
         failed = 0
-        for ll in active:
-            click.echo(f"→ {ll.id}  org={ll.close_org_id}  {ll.name!r}")
+        for ll_id, org_id, name in [(ll.id, ll.close_org_id, ll.name) for ll in active]:
+            click.echo(f"→ {ll_id}  org={org_id}  {name!r}")
             try:
                 # 1. Pause so the scheduler cannot poll this list mid-reseed.
-                ll.status = STATUS_PAUSED
+                #    Skip it if someone paused or deleted it since we started.
+                paused = LeadList.query.filter_by(id=ll_id, status=STATUS_ACTIVE).update(
+                    {"status": STATUS_PAUSED})
                 db.session.commit()
+                if not paused:
+                    click.echo("    - no longer active, skipped")
+                    continue
 
                 # 2. Re-seed: move the checkpoint to now and mark recent matches seen.
-                seed_queue(ll.id)
+                seed_queue(ll_id)
 
-                # 3. Refresh from DB (seed_queue may have committed) and resume.
-                db.session.refresh(ll)
-                ll.status = STATUS_ACTIVE
+                # 3. Resume, unless someone deleted it meanwhile.
+                LeadList.query.filter_by(id=ll_id, status=STATUS_PAUSED).update({"status": STATUS_ACTIVE})
                 db.session.commit()
-                click.echo(f"    ✓ re-seeded ({len(ll.seeded_lead_ids or [])} lead(s) snapshotted)")
+                ll = db.session.get(LeadList, ll_id)
+                seeded = len(ll.seeded_lead_ids or []) if ll else 0
+                click.echo(f"    ✓ re-seeded ({seeded} lead(s) snapshotted)")
                 succeeded += 1
             except Exception as exc:
                 # Keep going — one bad list should not block the rest. Leave it
