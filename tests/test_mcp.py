@@ -370,7 +370,10 @@ class ReadToolsTest(McpTestCase):
 
     def test_write_scope_reports_what_the_person_can_do(self):
         token = self.connect(self.ann, "robin.read robin.write")
-        self.assertTrue(self.call("get_robin_status", token)["access"]["can_make_changes_now"])
+        for on in (True, False):
+            with mock.patch.dict(_app.config, MCP_WRITES_ENABLED=on):
+                self.assertEqual(self.call("get_robin_status", token)["access"],
+                                 {"granted": "read, write and delete", "can_make_changes_now": on})
 
     def test_groups(self):
         self.log("One", datetime(2026, 5, 1, 12))

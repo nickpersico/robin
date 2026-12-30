@@ -25,6 +25,8 @@ class Config:
     ).rstrip("/")
     # Lets AI apps connect to Robin over MCP. Off unless set to "true".
     MCP_ENABLED = os.environ.get("MCP_ENABLED", "").strip().lower() == "true"
+    # Also lets them make changes, for people who agreed to it. Off unless "true".
+    MCP_WRITES_ENABLED = os.environ.get("MCP_WRITES_ENABLED", "").strip().lower() == "true"
 
     CLOSE_AUTHORIZE_URL = "https://app.close.com/oauth2/authorize/"
     CLOSE_TOKEN_URL = "https://api.close.com/oauth2/token/"

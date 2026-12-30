@@ -20,6 +20,7 @@ STATUS_ACTIVE = "active"        # ongoing / watching for new leads
 STATUS_PAUSED = "paused"        # manually paused
 STATUS_COMPLETED = "completed"  # one_time finished
 STATUS_FAILED = "failed"        # error during run
+STATUS_DELETED = "deleted"      # hidden everywhere, kept for its Activity Log entries
 
 
 class LeadList(db.Model):

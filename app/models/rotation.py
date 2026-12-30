@@ -41,6 +41,12 @@ class Rotation(db.Model):
         lazy="dynamic",
     )
 
+    @property
+    def current_lead_lists(self):
+        """A query for the Lead Lists that use this Group, without deleted ones."""
+        from .lead_list import STATUS_DELETED, LeadList
+        return self.lead_lists.filter(LeadList.status != STATUS_DELETED)
+
     def next_member(self):
         """Return the RotationMember who should receive the next lead."""
         active_members = [m for m in self.members if m.is_active]

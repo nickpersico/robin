@@ -40,6 +40,7 @@ from app.models.lead_list import LeadList, STATUS_ACTIVE, STATUS_PAUSED  # noqa:
 from app.models.rotation import Rotation, RotationMember  # noqa: E402
 from app.models.user import User  # noqa: E402
 from app.services import assignment_engine as engine  # noqa: E402
+from app.services import lead_lists as rules  # noqa: E402
 
 
 
@@ -179,17 +180,45 @@ class GroupTests(WebTestCase):
         lead_list = self.make_lead_list(group)
         kept_id = group.members[1].id
         entry = self.log(lead_list, "lead_1", member=group.members[0])
-        group.current_index = 5
+        group.current_index = 5  # Bo's turn
         db.session.commit()
 
         self.post(f"/groups/{group.id}/edit",
                   {"name": "AEs", "description": "", "member_ids": ["user_c", "user_b"]})
 
-        self.assertEqual((group.name, group.description, group.current_index), ("AEs", None, 0))
+        self.assertEqual((group.name, group.description, group.current_index), ("AEs", None, 1))
         self.assertEqual([m.close_user_id for m in group.members], ["user_c", "user_b"])
         self.assertEqual(group.members[1].id, kept_id)
         self.assertIsNone(entry.rotation_member_id)
         self.assertEqual(entry.close_user_name, "Ann A")
+
+    def test_whoever_is_next_stays_next(self):
+        group = self.make_group(("user_a", "user_b", "user_c"))
+
+        def next_after(turn, members):
+            self.post(f"/groups/{group.id}/edit", {"name": "SDRs", "member_ids": ["user_a", "user_b", "user_c"]})
+            group.current_index = turn
+            db.session.commit()
+            self.post(f"/groups/{group.id}/edit", {"name": "SDRs", "member_ids": members})
+            return group.next_member().close_user_id
+        self.assertEqual(next_after(1, ["user_b", "user_c"]), "user_b")
+        self.assertEqual(next_after(1, ["user_a", "user_c"]), "user_c")
+        self.assertEqual(next_after(2, ["user_a", "user_b"]), "user_a")
+        self.assertEqual(next_after(1, ["user_c", "user_b", "user_a"]), "user_b")
+
+    def test_deleting_a_group_keeps_the_history_of_a_list_deleted_before_it(self):
+        group = self.make_group()
+        lead_list = self.make_lead_list(group)
+        self.log(lead_list, "lead_1", member=group.members[0])
+        rules.retire_lead_list(lead_list)
+        self.assertEqual(self.web.get(f"/lead-lists/{lead_list.id}").status_code, 404)
+        self.assertNotIn(b"Demo requests", self.web.get("/lead-lists/").data)
+        self.assertNotIn(b"Demo requests", self.web.get(f"/groups/{group.id}").data)
+        self.post(f"/groups/{group.id}/delete")
+        self.assertEqual(Rotation.query.count(), 0)
+        items = self.web.get("/activity/api").get_json()["items"]
+        self.assertEqual([(i["queue_name"], i["queue_deleted"], i["close_user_name"]) for i in items],
+                         [("Demo requests", True, "Ann A")])
 
     def test_delete_removes_its_lead_lists(self):
         group = self.make_group()
@@ -346,7 +375,7 @@ class ActivityTests(WebTestCase):
         self.assertEqual(item, {
             "assigned_at": "2026-01-10T12:00:00Z", "close_lead_id": "lead_old",
             "close_lead_name": "Lead lead_old", "close_user_name": "Ann A",
-            "queue_name": "Demo requests", "queue_id": self.lead_list.id,
+            "queue_name": "Demo requests", "queue_id": self.lead_list.id, "queue_deleted": False,
             "rotation_name": "SDRs", "rotation_id": self.group.id,
             "workflow_name": None, "workflow_id": None, "workflow_subscription_id": None,
         })

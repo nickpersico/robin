@@ -120,7 +120,7 @@ def superadmin_organizations():
     organizations = query.order_by(Organization.name).all()
     list_counts = dict(
         db.session.query(LeadList.close_org_id, func.count(LeadList.id))
-        .group_by(LeadList.close_org_id).all()
+        .filter(LeadList.status != "deleted").group_by(LeadList.close_org_id).all()
     )
     return render_template(
         "admin/system_organizations.html",

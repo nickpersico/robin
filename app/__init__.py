@@ -160,6 +160,22 @@ def create_app(config_class=Config):
                 purge_expired()
 
         scheduler.add_job(func=_purge_oauth_job, trigger="interval", hours=6, id="purge_oauth")
+
+        # Checks people ask for run one at a time, away from the regular ones.
+        scheduler.add_executor("threadpool", "requested_checks", max_workers=1)
+
+        def _requested_check_job(lead_list_id):
+            from .services.assignment_engine import poll_queue
+            with app.app_context():
+                poll_queue(lead_list_id)
+
+        def request_check(lead_list_id):
+            """Check a Lead List soon, in the background. Asking twice checks once."""
+            scheduler.add_job(
+                func=_requested_check_job, args=[lead_list_id], executor="requested_checks",
+                id=f"requested_check:{lead_list_id}", replace_existing=True, misfire_grace_time=300)
+
+        app.extensions["request_check"] = request_check
         scheduler.start()
         app.logger.info("Scheduler started — polling every 5 minutes.")
 

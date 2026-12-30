@@ -12,12 +12,13 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Annotated, Literal, Optional, Union
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from flask import current_app
 from pydantic import Field
 from sqlalchemy import and_, func, or_
 
 from ..extensions import db
 from ..models.assignment_log import AssignmentLog
-from ..models.lead_list import STATUS_ACTIVE, LeadList
+from ..models.lead_list import STATUS_ACTIVE, STATUS_DELETED, LeadList
 from ..models.rotation import Rotation
 from ..services import activity, filter_preview, groups, lead_filters, lead_lists, oauth
 from ..services.close_api import CloseAPIError
@@ -82,7 +83,7 @@ def get_robin_status() -> dict:
                    "role": me.role, "status": me.status},
         "access": {
             "granted": "read, write and delete" if grant().includes_write else "read only",
-            "can_make_changes_now": grant().can_write,
+            "can_make_changes_now": grant().can_write and current_app.config["MCP_WRITES_ENABLED"],
         },
         "close_connection": own_connection,
         "lead_checks": {
@@ -134,7 +135,8 @@ def _group_facts(group_ids):
     """({group: number of Lead Lists}, {group: last activity}) in two queries."""
     lists = dict(
         db.session.query(LeadList.rotation_id, func.count(LeadList.id))
-        .filter(LeadList.rotation_id.in_(group_ids)).group_by(LeadList.rotation_id).all())
+        .filter(LeadList.rotation_id.in_(group_ids), LeadList.status != STATUS_DELETED)
+        .group_by(LeadList.rotation_id).all())
     last = dict(
         db.session.query(LeadList.rotation_id, func.max(AssignmentLog.assigned_at))
         .join(AssignmentLog, AssignmentLog.queue_id == LeadList.id)
@@ -169,7 +171,7 @@ def get_group(group_id: GroupId) -> dict:
             "leads_since_added": counts.get(m.id, 0),
         } for m in group.members],
         "lead_lists": [{"id": ll.id, "name": ll.name, "status": ll.status}
-                       for ll in group.lead_lists.order_by(LeadList.name)],
+                       for ll in group.current_lead_lists.order_by(LeadList.name)],
         "last_activity_at": _utc(groups.last_assignment_at(group)),
     }
 
@@ -229,8 +231,8 @@ def get_lead_list(lead_list_id: LeadListId) -> dict:
     }
 
 
-def _lead_list(lead_list_id):
-    found = lead_lists.get_lead_list(user().close_org_id, lead_list_id)
+def _lead_list(lead_list_id, include_deleted=False):
+    found = lead_lists.get_lead_list(user().close_org_id, lead_list_id, include_deleted)
     if found is None:
         raise ToolRefused("There is no Lead List with that ID. Use list_lead_lists to find it.")
     return found
@@ -315,6 +317,11 @@ def preview_lead_filter(filters: Filters = None, smart_view_id: SmartViewId = No
     """
     close = close_client()
     query, notes = filter_preview.load_filter(close, filters, smart_view_id)
+    return describe_filter(close, query, notes)
+
+
+def describe_filter(close, query, notes) -> dict:
+    """What a checked filter means and matches, for the person to look over."""
     found = filter_preview.preview(close, query)
     if found["matches_every_lead"]:
         notes.append("This matches every lead in the organization. Check that it's what the person wants.")
@@ -350,8 +357,9 @@ def search_activity(
     Find individual assignments and Workflow triggers in the Activity Log,
     newest first. Use it for "who got this lead?" or "what happened today?".
     For counts, use summarize_activity instead. "group" is the one the Lead List
-    uses now, which may not be the one that received the lead. Deleting a Lead
-    List or Group on Robin's website deletes its entries, so they aren't here.
+    uses now, which may not be the one that received the lead. Entries of a Lead
+    List deleted by an AI app are kept and marked. Deleting a Lead List or Group
+    on Robin's website deletes its entries, so they aren't here.
     """
     start, end = _bounds(start_date, end_date, _zone(time_zone))
     query = _activity(start, end, group_id, lead_list_id, person_id, lead)
@@ -384,7 +392,8 @@ def summarize_activity(
     covers the last 7 days including today. Someone who received nothing isn't
     listed, so compare with get_group to spot them. Activity counts toward the
     Group its Lead List uses now, even if that was changed later; the row with no
-    ID is for lists without one. Deleted Lead Lists and Groups aren't counted.
+    ID is for lists without one. Lead Lists deleted by an AI app still count, but
+    those deleted on Robin's website, with or without their Group, don't.
     """
     zone = _zone(time_zone)
     today = datetime.now(zone).date()
@@ -439,7 +448,7 @@ def _activity(start, end, group_id, lead_list_id, person_id, search=None):
     if group_id:
         _group(group_id)
     if lead_list_id:
-        _lead_list(lead_list_id)
+        _lead_list(lead_list_id, include_deleted=True)
     if person_id and not person_id.startswith("user_"):
         raise ToolRefused("person_id must be a Close user ID, which starts with user_, not a name.")
     return activity.activity_query(
@@ -461,7 +470,7 @@ def _entry(log):
                         if log.was_assigned else None),
         "workflow_triggered": ({"id": log.workflow_id, "name": log.workflow_name}
                                if log.was_workflow_triggered else None),
-        "lead_list": {"id": ll.id, "name": ll.name},
+        "lead_list": {"id": ll.id, "name": ll.name, "deleted": ll.status == STATUS_DELETED},
         "group": {"id": ll.rotation.id, "name": ll.rotation.name} if ll.rotation else None,
     }
 

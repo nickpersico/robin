@@ -11,7 +11,7 @@ from typing import List, Optional
 from sqlalchemy.orm import defer, selectinload
 
 from ..extensions import db
-from ..models.lead_list import LeadList, STATUS_ACTIVE, STATUS_PAUSED, TYPE_ONGOING
+from ..models.lead_list import LeadList, STATUS_ACTIVE, STATUS_DELETED, STATUS_PAUSED, TYPE_ONGOING
 from ..models.rotation import Rotation
 from .assignment_engine import _list_org_id, seed_queue
 from .errors import ValidationError
@@ -49,13 +49,17 @@ def list_lead_lists(close_org_id: str, newest_first: bool = False) -> List[LeadL
         # seeded_lead_ids can hold thousands of IDs that only lead checks need.
         .options(selectinload(LeadList.rotation).selectinload(Rotation.members),
                  defer(LeadList.seeded_lead_ids))
-        .filter(LeadList.close_org_id == close_org_id).order_by(order).all())
+        .filter(LeadList.close_org_id == close_org_id, LeadList.status != STATUS_DELETED)
+        .order_by(order).all())
 
 
-def get_lead_list(close_org_id: str, lead_list_id: str) -> Optional[LeadList]:
-    """One Lead List, or None if it doesn't exist or belongs to another org."""
+def get_lead_list(close_org_id: str, lead_list_id: str,
+                  include_deleted: bool = False) -> Optional[LeadList]:
+    """One Lead List, or None if it doesn't exist, was deleted or belongs to another org."""
     lead_list = db.session.get(LeadList, lead_list_id)
     if lead_list is None or _list_org_id(lead_list) != close_org_id:
+        return None
+    if lead_list.status == STATUS_DELETED and not include_deleted:
         return None
     return lead_list
 
@@ -107,18 +111,22 @@ def settings_errors(close_org_id: str, settings: LeadListSettings,
 
 
 def create_lead_list(close_org_id: str, settings: LeadListSettings,
-                     options: CloseOptions) -> LeadList:
-    """Create an active Lead List that acts on leads created from now on."""
+                     options: CloseOptions, start: bool = True) -> LeadList:
+    """
+    Create a Lead List that acts on leads created from now on, or a paused one
+    that waits to be resumed.
+    """
     _check(close_org_id, settings, options)
     lead_list = LeadList(
         close_org_id=close_org_id,
         queue_type=TYPE_ONGOING,
-        status=STATUS_ACTIVE,
+        status=STATUS_ACTIVE if start else STATUS_PAUSED,
     )
     _apply(lead_list, settings, options)
     db.session.add(lead_list)
     db.session.commit()
-    seed_queue(lead_list.id)
+    if start:
+        seed_queue(lead_list.id)
     return lead_list
 
 
@@ -158,6 +166,14 @@ def resume_lead_list(lead_list: LeadList) -> None:
 def delete_lead_list(lead_list: LeadList) -> None:
     """Delete a Lead List and its history."""
     db.session.delete(lead_list)
+    db.session.commit()
+
+
+def retire_lead_list(lead_list: LeadList) -> None:
+    """Stop and hide a Lead List for good, but keep its history."""
+    # Its Group may be deleted later, and history is found by organization.
+    lead_list.close_org_id = _list_org_id(lead_list)
+    lead_list.status = STATUS_DELETED
     db.session.commit()
 
 

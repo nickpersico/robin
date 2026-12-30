@@ -8,7 +8,7 @@ from typing import List, Optional
 
 from ..extensions import db
 from ..models.assignment_log import AssignmentLog
-from ..models.lead_list import LeadList
+from ..models.lead_list import STATUS_DELETED, LeadList
 from ..models.rotation import Rotation
 
 
@@ -81,6 +81,7 @@ def activity_item(log: AssignmentLog) -> dict:
         "close_user_name": (log.close_user_name or log.close_user_id) if log.close_user_id else None,
         "queue_name": lead_list.name,
         "queue_id": lead_list.id,
+        "queue_deleted": lead_list.status == STATUS_DELETED,
         "rotation_name": group.name if group else None,
         "rotation_id": group.id if group else None,
         "workflow_name": log.workflow_name,

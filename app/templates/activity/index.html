@@ -390,8 +390,10 @@
               escHtml(item.close_lead_name) + '</a></td>' +
             '<td>' + assignedCell + '</td>' +
             '<td>' + workflowCell + '</td>' +
-            '<td><a href="/lead-lists/' + encodeURIComponent(item.queue_id) + '">' +
-              escHtml(item.queue_name) + '</a></td>' +
+            '<td>' + (item.queue_deleted
+              ? escHtml(item.queue_name) + ' <span class="text-muted">(deleted)</span>'
+              : '<a href="/lead-lists/' + encodeURIComponent(item.queue_id) + '">' +
+                  escHtml(item.queue_name) + '</a>') + '</td>' +
             '<td>' + groupCell + '</td>';
           tbody.appendChild(tr);
         });
