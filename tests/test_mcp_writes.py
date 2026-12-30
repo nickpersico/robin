@@ -16,7 +16,7 @@ from test_mcp import READ_TOOLS, FakeClose, McpTestCase, _app  # isort: skip
 from app.extensions import db
 from app.mcp import runner
 from app.mcp.endpoint import McpEndpoint
-from app.models import LeadList, McpToolCall, Rotation
+from app.models import LeadList, McpToolCall, Rotation, User
 from app.services import assignment_engine as engine
 from app.services.close_api import CloseAPIError
 
@@ -66,6 +66,9 @@ class WriteAccessTest(WriteTestCase):
     def test_tools_describe_what_they_do(self):
         tools = {t["name"]: t for t in self.rpc("tools/list", token=self.writer)["tools"]}
         destructive = [n for n in WRITE_TOOLS if tools[n]["annotations"]["destructiveHint"]]
+        reaching = [n for n in tools if tools[n]["annotations"]["openWorldHint"]]
+        self.assertEqual(sorted(reaching), ["check_lead_list_now", "create_lead_list", "resume_lead_list",
+                                            "update_lead_list"])
         self.assertEqual(destructive, ["delete_group", "delete_lead_list", "update_group", "update_lead_list"])
         for name in WRITE_TOOLS:
             self.assertFalse(tools[name]["annotations"]["readOnlyHint"], name)
@@ -107,6 +110,24 @@ class WriteAccessTest(WriteTestCase):
         self.assertEqual(LeadList.query.count(), 3)
         # A name that is only taken elsewhere is free, and says nothing about it.
         self.assertTrue(self.write("create_group", name="Secret group", member_ids=["user_a"])["changed"])
+
+    def test_access_taken_away_while_waiting_on_close(self):
+        def suspended_meanwhile(_self):
+            User.query.filter_by(id=self.ann.id).update({"status": "suspended"})
+            db.session.commit()
+            return [{"id": "user_a", "email": "a@example.com"}]
+        with mock.patch.object(FakeClose, "get_active_org_members", suspended_meanwhile):
+            self.assertRefused(self.write("create_group", name="AEs", member_ids=["user_a"]), "has ended")
+        self.assertEqual(Rotation.query.filter_by(name="AEs").count(), 0)
+
+    def test_unknown_arguments_are_refused(self):
+        for tool, args in (("update_lead_list", {"lead_list_id": self.demos.id, "name": "X", "status": "paused"}),
+                           ("update_group", {"group_id": self.group.id, "name": "X", "members": ["user_a"]}),
+                           ("list_groups", {"serch": "x"})):
+            self.assertRefused(self.write(tool, **args), "not permitted")
+        self.assertEqual((self.demos.name, self.group.name), ("Demos", "SDRs"))
+        for tool in self.rpc("tools/list", token=self.writer)["tools"]:
+            self.assertIs(tool["inputSchema"]["additionalProperties"], False)
 
     def test_changes_have_their_own_limit(self):
         with mock.patch.object(runner, "CHANGES_PER_MINUTE", 1):
@@ -162,6 +183,7 @@ class GroupToolsTest(WriteTestCase):
         for changed in (True, False):
             answer = self.write("update_group", group_id=self.group.id, remove_member_ids=["user_b"])
             self.assertEqual((answer["changed"], self.members()), (changed, ["user_a"]))
+        self.assertIn("Not in this Group, so not taken out: user_b", answer["what_happened"])
         for changed in (True, False):
             answer = self.write("update_group", group_id=self.group.id, add_member_ids=["user_b"])
             self.assertEqual((answer["changed"], self.members()), (changed, ["user_a", "user_b"]))
@@ -240,6 +262,17 @@ class LeadListToolsTest(WriteTestCase):
         self.assertEqual(LeadList.query.count(), 3)
         self.assertTrue(self.create(filters=[], allow_every_lead=True)["changed"])
 
+    def test_a_filter_part_with_no_effect_is_pointed_out(self):
+        def find(_self, query, limit=0):
+            return (4 if len(query["queries"]) == 3 else 50), []
+        two = INBOUND + [{"filter_type": "exists", "field": "name", "is_set": True}]
+        with mock.patch.object(FakeClose, "find_leads", find):
+            self.assertIn("Warning", self.create(filters=two)["what_happened"])
+
+    def test_a_setting_close_no_longer_has_is_explained(self):
+        self.assertRefused(self.write("update_lead_list", lead_list_id=self.nurture.id, name="Later",
+                                      trigger_workflow={"workflow_id": "seq_gone"}), "stop_workflow")
+
     def test_update_changes_only_what_is_sent(self):
         self.demos.last_checked_at = WEEKS_AGO
         answer = self.write("update_lead_list", lead_list_id=self.demos.id, name="Demo requests",
@@ -295,7 +328,10 @@ class LeadListToolsTest(WriteTestCase):
                                       ("pause_lead_list", False, "paused")):
             self.assertEqual(self.write(tool, lead_list_id=self.demos.id)["changed"], changed)
             self.assertEqual((self.demos.status, self.demos.last_checked_at), (status, WEEKS_AGO))
-        self.assertIn("from now on", self.write("resume_lead_list", lead_list_id=self.demos.id)["what_happened"])
+        answer = self.write("resume_lead_list", lead_list_id=self.demos.id)
+        self.assertIn("from now on", answer["what_happened"])
+        self.assertIn("between 2026-01-01T00:00:00Z and", answer["what_happened"])
+        self.assertEqual(answer["lead_list"]["started_at"], answer["lead_list"]["up_to_date_as_of"])
         self.assertGreater(self.demos.last_checked_at, datetime.utcnow() - timedelta(minutes=1))
 
     def test_check_now_runs_in_the_background(self):

@@ -307,7 +307,7 @@ def superadmin_toggle_lead_list(lead_list_id):
     from ..models.lead_list import LeadList, STATUS_ACTIVE, STATUS_PAUSED
     from ..services.assignment_engine import seed_queue, start_from_now
 
-    lead_list = db.session.get(LeadList, lead_list_id)
+    lead_list = db.session.get(LeadList, lead_list_id, with_for_update=True)
     if lead_list is None:
         abort(404)
 

@@ -194,7 +194,8 @@ def list_lead_lists(
     """
     List the Lead Lists in this organization, by name. Use it to find a Lead
     List's ID or see which lists use a Group. Returns each list's status,
-    actions and Group. Leads created before up_to_date_as_of have been handled.
+    actions and Group. Robin has dealt with leads created up to up_to_date_as_of.
+    It never acts on leads created before the list last started.
     """
     if group_id:
         _group(group_id)
@@ -214,8 +215,10 @@ def list_lead_lists(
 def get_lead_list(lead_list_id: LeadListId) -> dict:
     """
     Get one Lead List's full setup: its lead filter, actions and status. The
-    filter is in the format of Close's search API. Leads created before
-    up_to_date_as_of have been handled.
+    filter is in the format of Close's search API. Robin has
+    dealt with leads created from started_at up to up_to_date_as_of. It never acts
+    on earlier ones, such as those created while the list was paused. started_at
+    is empty if it isn't known.
     """
     ll = _lead_list(lead_list_id)
     return {
@@ -225,6 +228,7 @@ def get_lead_list(lead_list_id: LeadListId) -> dict:
         "status": ll.status,
         "actions": _actions(ll),
         "filter": ll.filters_json,
+        "started_at": _utc(ll.acts_from),
         "up_to_date_as_of": _utc(ll.last_checked_at),
         "created_at": _utc(ll.created_at),
         "problems": _list_problems(ll, datetime.utcnow()),

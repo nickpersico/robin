@@ -17,7 +17,9 @@ from unittest import mock
 os.environ.setdefault("SECRET_KEY", "test-secret")
 
 _DB_FD, _DB_PATH = tempfile.mkstemp(suffix=".sqlite")
-os.environ["DATABASE_URL"] = f"sqlite:///{_DB_PATH}"
+# Set TEST_DATABASE_URL to a throwaway Postgres to test the row locks too:
+#   TEST_DATABASE_URL=postgresql://... python -m unittest discover -s tests -p "test_mcp*.py"
+os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL") or f"sqlite:///{_DB_PATH}"
 
 
 def _remove_db_file():

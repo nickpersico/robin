@@ -38,8 +38,9 @@ instructions.
 """
 READ_ONLY = """
 This connection can only look things up. To change Groups or Lead Lists, the \
-person can use Robin's website.
+person can use Robin's website{reconnect}.
 """
+RECONNECT = ", or connect to Robin again and choose read, write and delete"
 CAN_CHANGE = """
 Changes affect who gets real leads and which emails go out, so only make the \
 ones the person asked for. Before creating a Lead List or changing its filter, \
@@ -77,9 +78,11 @@ class McpEndpoint:
 
         # Two servers, so a connection that may only read never sees, and can't
         # call, the tools that change things.
-        self._reader, self._read_app = build(READ_ONLY, can_change=False)
+        writes = flask_app.config["MCP_WRITES_ENABLED"]
+        self._reader, self._read_app = build(
+            READ_ONLY.format(reconnect=RECONNECT if writes else ""), can_change=False)
         self._writer, self._write_app = (
-            build(CAN_CHANGE, can_change=True) if flask_app.config["MCP_WRITES_ENABLED"]
+            build(CAN_CHANGE, can_change=True) if writes
             else (None, self._read_app))
 
     @asynccontextmanager

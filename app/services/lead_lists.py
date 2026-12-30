@@ -8,6 +8,7 @@ import json
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import defer, selectinload
 
 from ..extensions import db
@@ -123,7 +124,8 @@ def create_lead_list(close_org_id: str, settings: LeadListSettings,
         status=STATUS_ACTIVE if start else STATUS_PAUSED,
     )
     _apply(lead_list, settings, options)
-    start_from_now(lead_list)
+    if start:
+        start_from_now(lead_list)
     db.session.add(lead_list)
     db.session.commit()
     if start:
@@ -137,7 +139,10 @@ def update_lead_list(lead_list: LeadList, settings: LeadListSettings,
     Replace a Lead List's settings. Returns True if the filter changed, in
     which case the list starts again from now.
     """
+    _lock(lead_list)
     _check(_list_org_id(lead_list), settings, options)
+    # Its Group may be turned off below, and lists are found by organization.
+    lead_list.close_org_id = _list_org_id(lead_list)
     filter_changed = json.dumps(settings.filters, sort_keys=True) != json.dumps(
         lead_list.filters_json, sort_keys=True
     )
@@ -151,6 +156,7 @@ def update_lead_list(lead_list: LeadList, settings: LeadListSettings,
 
 
 def pause_lead_list(lead_list: LeadList) -> None:
+    _lock(lead_list)
     if lead_list.status != STATUS_ACTIVE:
         raise ValidationError("Only an active lead list can be paused.")
     lead_list.status = STATUS_PAUSED
@@ -159,6 +165,7 @@ def pause_lead_list(lead_list: LeadList) -> None:
 
 def resume_lead_list(lead_list: LeadList) -> None:
     """Resume from now: leads that arrived while paused are not acted on."""
+    _lock(lead_list)
     if lead_list.status != STATUS_PAUSED:
         raise ValidationError("Only a paused lead list can be resumed.")
     lead_list.status = STATUS_ACTIVE
@@ -179,6 +186,16 @@ def retire_lead_list(lead_list: LeadList) -> None:
     lead_list.close_org_id = _list_org_id(lead_list)
     lead_list.status = STATUS_DELETED
     db.session.commit()
+
+
+def _lock(lead_list: LeadList) -> None:
+    """Read it again and hold it until saved, so a deleted list can't come back."""
+    try:
+        db.session.refresh(lead_list, with_for_update=True)
+    except InvalidRequestError:
+        raise ValidationError("Someone just deleted this lead list.") from None
+    if lead_list.status == STATUS_DELETED:
+        raise ValidationError("Someone just deleted this lead list.")
 
 
 def _check(close_org_id, settings, options):

@@ -26,8 +26,7 @@ logger = logging.getLogger(__name__)
 
 # How many tools may run at once, and how many tokens may be checked at once.
 # They are separate so that tools waiting on Close can't stop others signing in.
-# With the website's 4 threads and the lead check that is 10 database
-# connections. SQLAlchemy allows 15, and a token refresh briefly needs a second.
+# Raising them needs more database connections: see the limit in app/config.py.
 MCP_THREADS = 3
 _threads = anyio.CapacityLimiter(MCP_THREADS)
 IDENTITY_THREADS = 2
@@ -70,11 +69,12 @@ async def _in_app_thread(app, limiter, fn, *args):
     return await anyio.to_thread.run_sync(run, limiter=limiter)
 
 
-def add_tool(server, app, fn, title, record=None, changes=False, destructive=False):
+def add_tool(server, app, fn, title, record=None, changes=False, destructive=False, reaches_leads=False):
     """
     Offer ``fn`` as a tool. Its name, arguments and docstring are what the AI app
     sees. ``record`` names the argument that says what it's about. ``changes``
     says it changes something, and ``destructive`` that it can undo or remove work.
+    ``reaches_leads`` says it can lead to assignments in Close or emails to people.
     """
     @functools.wraps(fn)
     async def call(**arguments):
@@ -88,8 +88,15 @@ def add_tool(server, app, fn, title, record=None, changes=False, destructive=Fal
         call, title=title, description=inspect.cleandoc(fn.__doc__), structured_output=True,
         annotations=ToolAnnotations(
             title=title, read_only_hint=not changes, destructive_hint=destructive,
-            idempotent_hint=True, open_world_hint=False),
+            idempotent_hint=True, open_world_hint=reaches_leads),
     )
+    # The SDK drops arguments it doesn't know, and the app would be told that a
+    # misspelled change was saved. Refuse them instead.
+    tool = server._tool_manager.get_tool(fn.__name__)
+    arguments_model = tool.fn_metadata.arg_model
+    arguments_model.model_config = {**arguments_model.model_config, "extra": "forbid"}
+    arguments_model.model_rebuild(force=True)
+    tool.parameters["additionalProperties"] = False
 
 
 @asynccontextmanager
@@ -142,6 +149,14 @@ def _run(fn, arguments, record, grant_id, changes=False):
         # A tool that creates something says what it was once it's done.
         about = arguments.get(record) if record else g.get("mcp_created")
         _record(grant_id, org_id, fn.__name__, about, outcome, started)
+
+
+def check_still_allowed():
+    """Check access again right before saving, after waiting on Close."""
+    grant = db.session.get(OAuthGrant, g.mcp_grant.id, populate_existing=True)
+    if not grant.is_live or grant.user.is_suspended:
+        raise ToolRefused("This connection to Robin has ended, so nothing was saved. Connect again.")
+    _check_may_change(grant)
 
 
 def _check_may_change(grant):

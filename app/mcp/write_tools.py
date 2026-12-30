@@ -20,9 +20,9 @@ from ..extensions import db
 from ..models.lead_list import STATUS_ACTIVE, STATUS_DELETED, STATUS_PAUSED
 from ..services import filter_preview, groups, lead_lists
 from .read_tools import (
-    Filters, GroupId, LeadListId, SmartViewId, _group, _lead_list, describe_filter, get_group, get_lead_list,
+    Filters, GroupId, LeadListId, SmartViewId, _group, _lead_list, _utc, describe_filter, get_group, get_lead_list,
 )
-from .runner import ToolRefused, add_tool, close_client, user
+from .runner import ToolRefused, add_tool, check_still_allowed, close_client, user
 
 ASSIGNED_PERSON = "assigned_person"
 FROM_NOW = "It only acts on leads created from now on."
@@ -39,23 +39,27 @@ class _Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+_OTHERWISE = "If false, those leads are skipped completely, and don't get the Workflow either."
+
+
 class AssignLead(_Settings):
     group_id: GroupId
     field_id: str = Field(description=(
         "The lead Custom Field that holds the assigned person. From list_close_options, kind assignment_fields."))
     replaces_existing_assignee: bool = Field(False, description=(
-        "Whether to assign leads whose field already names someone, replacing them."))
+        "Whether to assign leads whose field already names someone, replacing them. " + _OTHERWISE))
 
 
 class AssignLeadChange(_Settings):
     group_id: Optional[str] = Field(None, description="Group ID, from list_groups.")
     field_id: Optional[str] = Field(None, description="From list_close_options, kind assignment_fields.")
     replaces_existing_assignee: Optional[bool] = Field(None, description=(
-        "Whether to assign leads whose field already names someone, replacing them."))
+        "Whether to assign leads whose field already names someone, replacing them. " + _OTHERWISE))
 
 
 _RUNS_AS = (f"Who the Workflow runs as: a Close user ID, or \"{ASSIGNED_PERSON}\" for whoever "
-            "the lead is assigned to, which needs assign_lead.")
+            "the lead is assigned to, which needs assign_lead. "
+            "They need an email account connected in Close, or the Workflow can't start.")
 
 
 class TriggerWorkflow(_Settings):
@@ -74,11 +78,11 @@ def add_write_tools(server, app):
     add(create_group, "Create Group")
     add(update_group, "Update Group", record="group_id", destructive=True)
     add(delete_group, "Delete Group", record="group_id", destructive=True)
-    add(create_lead_list, "Create Lead List")
-    add(update_lead_list, "Update Lead List", record="lead_list_id", destructive=True)
+    add(create_lead_list, "Create Lead List", reaches_leads=True)
+    add(update_lead_list, "Update Lead List", record="lead_list_id", reaches_leads=True, destructive=True)
     add(pause_lead_list, "Pause Lead List", record="lead_list_id")
-    add(resume_lead_list, "Resume Lead List", record="lead_list_id")
-    add(check_lead_list_now, "Check Lead List now", record="lead_list_id")
+    add(resume_lead_list, "Resume Lead List", record="lead_list_id", reaches_leads=True)
+    add(check_lead_list_now, "Check Lead List now", record="lead_list_id", reaches_leads=True)
     add(delete_lead_list, "Delete Lead List", record="lead_list_id", destructive=True)
 
 
@@ -166,11 +170,13 @@ def update_group(
         said.append(f"Took out {_count(gone, 'member')}. Leads they already have stay theirs.")
     if [i for i in members if i in current] != [i for i in current if i not in gone]:
         said.append("Changed the turn order.")
+    strangers = [i for i in remove_member_ids or [] if i not in current]
+    note = f" Not in this Group, so not taken out: {', '.join(strangers)}." if strangers else ""
     if not said:
-        return _group_result(group.id, False, "It was already like that, so nothing changed.")
+        return _group_result(group.id, False, "It was already like that, so nothing changed." + note)
     groups.update_group(
         group, name or group.name, group.description if description is None else description, members, people)
-    return _group_result(group.id, True, " ".join(said))
+    return _group_result(group.id, True, " ".join(said) + note)
 
 
 def delete_group(group_id: GroupId) -> dict:
@@ -240,7 +246,8 @@ def create_lead_list(
     g.mcp_created = created.id
     return _list_result(created.id, True, (
         f"Created the Lead List and started it. {FROM_NOW}" if start_now
-        else "Created the Lead List, paused. It does nothing until resume_lead_list starts it."), facts)
+        else "Created the Lead List, paused. It does nothing until resume_lead_list starts it.")
+        + _filter_warning(facts), facts)
 
 
 def update_lead_list(
@@ -281,7 +288,11 @@ def update_lead_list(
     close = close_client()
     ll = _lead_list(lead_list_id)
     seen = _settings_of(ll)
-    options = _close_options(close, changed_settings(ll))
+    try:
+        options = _close_options(close, changed_settings(ll))
+    except ToolRefused as e:
+        raise ToolRefused(f"{e} If you didn't send that setting, it is one the Lead List already has and must be "
+                          "replaced or turned off (stop_assigning or stop_workflow) before anything else.") from e
     query, facts = _checked_filter(close, filters, smart_view_id, allow_every_lead) if new_filter else (None, None)
 
     ll = _locked(_lead_list(lead_list_id))
@@ -304,7 +315,7 @@ def update_lead_list(
         said += " They apply from the next check, within 5 minutes."
     else:
         said += " The list isn't running, so it does nothing until resume_lead_list starts it."
-    return _list_result(ll.id, True, said, facts)
+    return _list_result(ll.id, True, said + _filter_warning(facts), facts)
 
 
 def pause_lead_list(lead_list_id: LeadListId) -> dict:
@@ -316,19 +327,25 @@ def pause_lead_list(lead_list_id: LeadListId) -> dict:
     if ll.status == STATUS_PAUSED:
         return _list_result(ll.id, False, "It was already paused, so nothing changed.")
     lead_lists.pause_lead_list(ll)
-    return _list_result(ll.id, True, "Paused it. A check that is already running may still finish.")
+    return _list_result(ll.id, True, "Paused it. If a check was running, it stops after the lead it is on.")
 
 
 def resume_lead_list(lead_list_id: LeadListId) -> dict:
     """
-    Start a paused Lead List again, from now. Leads created while it was paused
-    aren't acted on, so tell the person to assign those another way.
+    Start a paused Lead List again, from now. Leads it hadn't handled yet, such as
+    those created while it was paused, are never acted on. Tell the person which
+    dates that covers, so they can assign those leads another way.
     """
     ll = _locked(_lead_list(lead_list_id))
     if ll.status == STATUS_ACTIVE:
         return _list_result(ll.id, False, "It was already active, so nothing changed.")
+    handled_until = ll.last_checked_at
     lead_lists.resume_lead_list(ll)
-    return _list_result(ll.id, True, f"Resumed it. {FROM_NOW}")
+    said = f"Resumed it. {FROM_NOW}"
+    if handled_until:
+        said += (f" It won't act on leads created between {_utc(handled_until)} and {_utc(ll.acts_from)} "
+                 "that it hadn't handled.")
+    return _list_result(ll.id, True, said)
 
 
 def check_lead_list_now(lead_list_id: LeadListId) -> dict:
@@ -339,8 +356,8 @@ def check_lead_list_now(lead_list_id: LeadListId) -> dict:
     """
     ll = _lead_list(lead_list_id)
     if ll.status != STATUS_ACTIVE:
-        raise ToolRefused("Only an active Lead List can be checked. Use resume_lead_list to start it, if the "
-                          "person wants that.")
+        raise ToolRefused(f"Only an active Lead List can be checked, and this one is {ll.status}." + (
+            " Use resume_lead_list to start it, if the person wants that." if ll.status == STATUS_PAUSED else ""))
     request_check = current_app.extensions.get("request_check")
     if request_check is None:
         raise ToolRefused("Robin can't start a check right now.")
@@ -362,7 +379,7 @@ def delete_lead_list(lead_list_id: LeadListId) -> dict:
     lead_lists.retire_lead_list(ll)
     return {"changed": True, "what_happened": (
         f"Deleted the Lead List \"{ll.name}\". Its Activity Log entries are kept. "
-        "A check that is already running may still finish.")}
+        "If a check was running, it stops after the lead it is on.")}
 
 
 def _settings_of(ll):
@@ -432,6 +449,13 @@ def _checked_filter(close, filters, smart_view_id, allow_every_lead):
     return query, facts
 
 
+def _filter_warning(facts):
+    if not facts or not facts["parts_that_exclude_nothing"]:
+        return ""
+    return (" Warning: some parts of the filter match every lead when used alone, so it may act on more leads than "
+            f"the person expects: {'; '.join(facts['parts_that_exclude_nothing'])}. Tell the person.")
+
+
 def _already_exists(ll):
     return _list_result(ll.id, False, (
         "A Lead List with this name already exists, so nothing was created or changed. Compare its setup "
@@ -471,6 +495,7 @@ def _locked(row, include_deleted=False):
         raise ToolRefused("Someone just deleted that.") from None
     if not include_deleted and getattr(row, "status", None) == STATUS_DELETED:
         raise ToolRefused("Someone just deleted that.")
+    check_still_allowed()
     return row
 
 
@@ -483,3 +508,4 @@ def _one_create_at_a_time():
     if db.engine.dialect.name == "postgresql":
         db.session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                            {"key": f"robin:create:{user().close_org_id}"})
+    check_still_allowed()

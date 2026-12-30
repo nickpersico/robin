@@ -77,6 +77,8 @@ def update_group(group: Rotation, name: str, description: str,
                  member_ids: List[str], org_users: List[dict]) -> Rotation:
     """Replace a Group's name, description and ordered member list."""
     validate_group(name, member_ids)
+    # Wait for a lead check that is saving an assignment, and hold off others.
+    db.session.refresh(group, with_for_update=True)
     group.name = name.strip()
     group.description = (description or "").strip() or None
 
@@ -131,6 +133,7 @@ def update_group(group: Rotation, name: str, description: str,
 
 def delete_group(group: Rotation) -> None:
     """Delete a Group along with its Lead Lists and their history."""
+    db.session.refresh(group, with_for_update=True)
     # Lists that were already deleted but kept for their history stay, and so
     # does history that mentions these members in lists that left this Group.
     group.lead_lists.filter(LeadList.status == STATUS_DELETED).update(

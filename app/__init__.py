@@ -173,7 +173,7 @@ def create_app(config_class=Config):
             """Check a Lead List soon, in the background. Asking twice checks once."""
             scheduler.add_job(
                 func=_requested_check_job, args=[lead_list_id], executor="requested_checks",
-                id=f"requested_check:{lead_list_id}", replace_existing=True, misfire_grace_time=300)
+                id=f"requested_check:{lead_list_id}", replace_existing=True, misfire_grace_time=None)
 
         app.extensions["request_check"] = request_check
         scheduler.start()

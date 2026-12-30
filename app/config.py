@@ -12,6 +12,9 @@ class Config:
         _db_url = _db_url.replace("postgres://", "postgresql://", 1)
     SQLALCHEMY_DATABASE_URI = _db_url
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+    # 5 are kept open and up to 15 more opened when busy. Website requests, AI
+    # apps and lead checks can need 17 at once, plus one for a token refresh.
+    SQLALCHEMY_ENGINE_OPTIONS = {"max_overflow": 15}
 
     CLOSE_CLIENT_ID = os.environ.get("CLOSE_CLIENT_ID")
     CLOSE_CLIENT_SECRET = os.environ.get("CLOSE_CLIENT_SECRET")

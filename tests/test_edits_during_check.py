@@ -38,6 +38,7 @@ from app.extensions import db  # noqa: E402
 from app.models import AssignmentLog, LeadList, Rotation, RotationMember, User  # noqa: E402
 from app.services import assignment_engine as engine, groups, lead_lists  # noqa: E402
 from app.services.close_api import CloseAPIError  # noqa: E402
+from app.services.errors import ValidationError  # noqa: E402
 
 _app = create_app()
 FILTER = {"type": "and", "queries": []}
@@ -140,6 +141,11 @@ class EditsDuringCheckTest(unittest.TestCase):
         self.assertIsNone(AssignmentLog.query.filter_by(close_lead_id="lead_1").one().rotation_member_id)
         self.assertEqual(self.check()["assigned"], 0)
 
+    def test_reordering_does_not_give_someone_two_leads_in_a_row(self):
+        self.close.meanwhile = lambda: self.set_members("c", "a", "b")
+        self.check()
+        self.assertEqual([who for _, who in self.close.assigned], ["user_a", "user_b", "user_c"])
+
     def test_pausing_stops_it_and_keeps_what_it_did(self):
         self.close.meanwhile = lambda: lead_lists.pause_lead_list(self.lead_list())
         self.check()
@@ -155,6 +161,20 @@ class EditsDuringCheckTest(unittest.TestCase):
         self.assertEqual(self.logged(), [("lead_1", "user_a")])
         self.assertGreaterEqual(self.lead_list().last_checked_at, self.now)
         self.assertEqual(self.check()["assigned"], 0)
+
+    def test_deleting_the_list_but_keeping_its_history(self):
+        self.close.meanwhile = lambda: lead_lists.retire_lead_list(self.lead_list())
+        self.check()
+        self.assertEqual((self.logged(), self.lead_list().status), ([("lead_1", "user_a")], "deleted"))
+
+    def test_a_deleted_list_can_not_be_brought_back(self):
+        lead_list = self.lead_list()
+        lead_lists.pause_lead_list(lead_list)
+        self.assertEqual(lead_list.status, "paused")
+        LeadList.query.update({"status": "deleted"}, synchronize_session=False)
+        with self.assertRaises(ValidationError):
+            lead_lists.resume_lead_list(lead_list)
+        self.assertEqual(lead_list.status, "deleted")
 
     def test_deleting_the_list_stops_it(self):
         self.close.meanwhile = lambda: lead_lists.delete_lead_list(self.lead_list())
