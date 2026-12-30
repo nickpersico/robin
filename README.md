@@ -130,6 +130,7 @@ Then add a CNAME record pointing to `robin-closekit.fly.dev` and update `CLOSE_R
 | `CLOSE_REDIRECT_URI` | Must exactly match the redirect URI registered in Close |
 | `PUBLIC_URL` | Where people reach Robin, with no trailing slash. Defaults to the address in `CLOSE_REDIRECT_URI` |
 | `MCP_ENABLED` | Set to `true` to let AI apps connect to Robin over MCP, at `/mcp`. Off by default. Needs the production server (`uvicorn asgi:app`), not `python run.py` |
+| `MCP_WRITES_ENABLED` | Set to `true` to also let those apps create, change and delete Groups and Lead Lists, for people who agreed to it when connecting. Off by default, and does nothing without `MCP_ENABLED` |
 
 ## Tech stack
 

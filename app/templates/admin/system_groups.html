@@ -52,7 +52,7 @@
             <span class="text-muted" style="font-size:.8rem;">({{ active_members | length }} active)</span>
           {% endif %}
         </td>
-        <td>{{ rotation.lead_lists.count() }}</td>
+        <td>{{ rotation.current_lead_lists.count() }}</td>
         <td class="text-muted">{{ rotation.created_at.strftime('%b %d, %Y') }}</td>
       </tr>
       {% endfor %}

@@ -10,7 +10,7 @@ from sqlalchemy.orm import selectinload
 
 from ..extensions import db
 from ..models.assignment_log import AssignmentLog
-from ..models.lead_list import LeadList
+from ..models.lead_list import STATUS_DELETED, LeadList
 from ..models.rotation import Rotation, RotationMember
 from .errors import ValidationError
 
@@ -77,8 +77,17 @@ def update_group(group: Rotation, name: str, description: str,
                  member_ids: List[str], org_users: List[dict]) -> Rotation:
     """Replace a Group's name, description and ordered member list."""
     validate_group(name, member_ids)
+    # Wait for a lead check that is saving an assignment, and hold off others.
+    db.session.refresh(group, with_for_update=True)
     group.name = name.strip()
     group.description = (description or "").strip() or None
+
+    # Whoever is next stays next. If they are being removed, it's the first
+    # person after them who stays.
+    turns = [m for m in group.members if m.is_active]
+    start = group.current_index % len(turns) if turns else 0
+    next_up = next((m.close_user_id for m in turns[start:] + turns[:start]
+                    if m.close_user_id in member_ids), None)
 
     # Diff the submitted member list against the current roster instead of
     # delete-and-recreate. Bulk-deleting RotationMember rows blows up with a
@@ -113,8 +122,10 @@ def update_group(group: Rotation, name: str, description: str,
             member.close_user_email = user_info.get("email", "") or member.close_user_email
             member.close_user_name = display_name(user_info) or member.close_user_name
 
-    if group.current_index >= len(member_ids):
-        group.current_index = 0
+    db.session.flush()
+    db.session.expire(group, ["members"])
+    turns = [m.close_user_id for m in group.members if m.is_active]
+    group.current_index = turns.index(next_up) if next_up in turns else 0
 
     db.session.commit()
     return group
@@ -122,6 +133,14 @@ def update_group(group: Rotation, name: str, description: str,
 
 def delete_group(group: Rotation) -> None:
     """Delete a Group along with its Lead Lists and their history."""
+    db.session.refresh(group, with_for_update=True)
+    # Lists that were already deleted but kept for their history stay, and so
+    # does history that mentions these members in lists that left this Group.
+    group.lead_lists.filter(LeadList.status == STATUS_DELETED).update(
+        {"rotation_id": None}, synchronize_session="fetch")
+    AssignmentLog.query.filter(
+        AssignmentLog.rotation_member_id.in_([m.id for m in group.members])
+    ).update({"rotation_member_id": None}, synchronize_session=False)
     db.session.delete(group)
     db.session.commit()
 

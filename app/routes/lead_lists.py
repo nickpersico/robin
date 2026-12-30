@@ -205,12 +205,15 @@ def edit_lead_list(lead_list_id: str):
 @login_required
 def toggle_lead_list(lead_list_id: str):
     lead_list = _get_lead_list_or_404(lead_list_id)
-    if lead_list.status == STATUS_PAUSED:
-        rules.resume_lead_list(lead_list)
-    elif lead_list.status == STATUS_ACTIVE:
-        rules.pause_lead_list(lead_list)
-    else:
-        flash("This lead list cannot be toggled in its current state.", "error")
+    try:
+        if lead_list.status == STATUS_PAUSED:
+            rules.resume_lead_list(lead_list)
+        elif lead_list.status == STATUS_ACTIVE:
+            rules.pause_lead_list(lead_list)
+        else:
+            flash("This lead list cannot be toggled in its current state.", "error")
+    except ValidationError as e:
+        flash(str(e), "error")
     return redirect(url_for("lead_lists.view_lead_list", lead_list_id=lead_list.id))
 
 

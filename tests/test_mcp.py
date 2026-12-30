@@ -17,7 +17,9 @@ from unittest import mock
 os.environ.setdefault("SECRET_KEY", "test-secret")
 
 _DB_FD, _DB_PATH = tempfile.mkstemp(suffix=".sqlite")
-os.environ["DATABASE_URL"] = f"sqlite:///{_DB_PATH}"
+# Set TEST_DATABASE_URL to a throwaway Postgres to test the row locks too:
+#   TEST_DATABASE_URL=postgresql://... python -m unittest discover -s tests -p "test_mcp*.py"
+os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL") or f"sqlite:///{_DB_PATH}"
 
 
 def _remove_db_file():
@@ -370,7 +372,10 @@ class ReadToolsTest(McpTestCase):
 
     def test_write_scope_reports_what_the_person_can_do(self):
         token = self.connect(self.ann, "robin.read robin.write")
-        self.assertTrue(self.call("get_robin_status", token)["access"]["can_make_changes_now"])
+        for on in (True, False):
+            with mock.patch.dict(_app.config, MCP_WRITES_ENABLED=on):
+                self.assertEqual(self.call("get_robin_status", token)["access"],
+                                 {"granted": "read, write and delete", "can_make_changes_now": on})
 
     def test_groups(self):
         self.log("One", datetime(2026, 5, 1, 12))

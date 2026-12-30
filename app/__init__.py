@@ -160,6 +160,22 @@ def create_app(config_class=Config):
                 purge_expired()
 
         scheduler.add_job(func=_purge_oauth_job, trigger="interval", hours=6, id="purge_oauth")
+
+        # Checks people ask for run one at a time, away from the regular ones.
+        scheduler.add_executor("threadpool", "requested_checks", max_workers=1)
+
+        def _requested_check_job(lead_list_id):
+            from .services.assignment_engine import poll_queue
+            with app.app_context():
+                poll_queue(lead_list_id)
+
+        def request_check(lead_list_id):
+            """Check a Lead List soon, in the background. Asking twice checks once."""
+            scheduler.add_job(
+                func=_requested_check_job, args=[lead_list_id], executor="requested_checks",
+                id=f"requested_check:{lead_list_id}", replace_existing=True, misfire_grace_time=None)
+
+        app.extensions["request_check"] = request_check
         scheduler.start()
         app.logger.info("Scheduler started — polling every 5 minutes.")
 
@@ -420,21 +436,27 @@ def create_app(config_class=Config):
 
         succeeded = 0
         failed = 0
-        for ll in active:
-            click.echo(f"→ {ll.id}  org={ll.close_org_id}  {ll.name!r}")
+        for ll_id, org_id, name in [(ll.id, ll.close_org_id, ll.name) for ll in active]:
+            click.echo(f"→ {ll_id}  org={org_id}  {name!r}")
             try:
                 # 1. Pause so the scheduler cannot poll this list mid-reseed.
-                ll.status = STATUS_PAUSED
+                #    Skip it if someone paused or deleted it since we started.
+                paused = LeadList.query.filter_by(id=ll_id, status=STATUS_ACTIVE).update(
+                    {"status": STATUS_PAUSED})
                 db.session.commit()
+                if not paused:
+                    click.echo("    - no longer active, skipped")
+                    continue
 
                 # 2. Re-seed: move the checkpoint to now and mark recent matches seen.
-                seed_queue(ll.id)
+                seed_queue(ll_id)
 
-                # 3. Refresh from DB (seed_queue may have committed) and resume.
-                db.session.refresh(ll)
-                ll.status = STATUS_ACTIVE
+                # 3. Resume, unless someone deleted it meanwhile.
+                LeadList.query.filter_by(id=ll_id, status=STATUS_PAUSED).update({"status": STATUS_ACTIVE})
                 db.session.commit()
-                click.echo(f"    ✓ re-seeded ({len(ll.seeded_lead_ids or [])} lead(s) snapshotted)")
+                ll = db.session.get(LeadList, ll_id)
+                seeded = len(ll.seeded_lead_ids or []) if ll else 0
+                click.echo(f"    ✓ re-seeded ({seeded} lead(s) snapshotted)")
                 succeeded += 1
             except Exception as exc:
                 # Keep going — one bad list should not block the rest. Leave it

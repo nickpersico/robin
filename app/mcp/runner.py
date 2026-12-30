@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 
 import anyio
 import anyio.to_thread
-from flask import g
+from flask import current_app, g
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
@@ -26,8 +26,7 @@ logger = logging.getLogger(__name__)
 
 # How many tools may run at once, and how many tokens may be checked at once.
 # They are separate so that tools waiting on Close can't stop others signing in.
-# With the website's 4 threads and the lead check that is 10 database
-# connections. SQLAlchemy allows 15, and a token refresh briefly needs a second.
+# Raising them needs more database connections: see the limit in app/config.py.
 MCP_THREADS = 3
 _threads = anyio.CapacityLimiter(MCP_THREADS)
 IDENTITY_THREADS = 2
@@ -35,6 +34,7 @@ _identity_threads = anyio.CapacityLimiter(IDENTITY_THREADS)
 
 # Per connection, so one busy app can't take every thread.
 CALLS_PER_MINUTE = 60
+CHANGES_PER_MINUTE = 20  # within the calls above
 CALLS_AT_ONCE = 2
 CALLS_IN_LINE = 10
 LONGEST_WAIT = 30
@@ -46,7 +46,7 @@ CLOSE_TIME_LIMIT = 25
 current_grant_id = contextvars.ContextVar("current_grant_id")
 
 # When each connection made its recent calls. Robin runs as one process.
-_recent_calls = {}
+_recent_calls, _recent_changes = {}, {}
 # Connections with calls under way: ``{grant_id: [limiter, how many calls]}``.
 # Both are only touched on the event loop, so they need no lock.
 _slots = {}
@@ -69,25 +69,34 @@ async def _in_app_thread(app, limiter, fn, *args):
     return await anyio.to_thread.run_sync(run, limiter=limiter)
 
 
-def add_tool(server, app, fn, title, record=None):
+def add_tool(server, app, fn, title, record=None, changes=False, destructive=False, reaches_leads=False):
     """
-    Offer ``fn`` as a read-only tool. Its name, arguments and docstring are what
-    the AI app sees. ``record`` names the argument that says what it's about.
+    Offer ``fn`` as a tool. Its name, arguments and docstring are what the AI app
+    sees. ``record`` names the argument that says what it's about. ``changes``
+    says it changes something, and ``destructive`` that it can undo or remove work.
+    ``reaches_leads`` says it can lead to assignments in Close or emails to people.
     """
     @functools.wraps(fn)
     async def call(**arguments):
         grant_id = current_grant_id.get()
         # Not recorded, so that a looping app can't fill the call record.
-        _check_rate(grant_id)
+        _check_rate(grant_id, changes)
         async with _slot(grant_id):
-            return await _in_app_thread(app, _threads, _run, fn, arguments, record, grant_id)
+            return await _in_app_thread(app, _threads, _run, fn, arguments, record, grant_id, changes)
 
     server.add_tool(
         call, title=title, description=inspect.cleandoc(fn.__doc__), structured_output=True,
         annotations=ToolAnnotations(
-            title=title, read_only_hint=True, destructive_hint=False,
-            idempotent_hint=True, open_world_hint=False),
+            title=title, read_only_hint=not changes, destructive_hint=destructive,
+            idempotent_hint=True, open_world_hint=reaches_leads),
     )
+    # The SDK drops arguments it doesn't know, and the app would be told that a
+    # misspelled change was saved. Refuse them instead.
+    tool = server._tool_manager.get_tool(fn.__name__)
+    arguments_model = tool.fn_metadata.arg_model
+    arguments_model.model_config = {**arguments_model.model_config, "extra": "forbid"}
+    arguments_model.model_rebuild(force=True)
+    tool.parameters["additionalProperties"] = False
 
 
 @asynccontextmanager
@@ -114,7 +123,7 @@ async def _slot(grant_id):
             _slots.pop(grant_id, None)
 
 
-def _run(fn, arguments, record, grant_id):
+def _run(fn, arguments, record, grant_id, changes=False):
     started = time.monotonic()
     outcome = OUTCOME_FAILED
     # Read again rather than trusting the check at the door, so a suspended
@@ -125,6 +134,8 @@ def _run(fn, arguments, record, grant_id):
     g.mcp_grant, g.mcp_user = grant, grant.user
     org_id = grant.user.close_org_id
     try:
+        if changes:
+            _check_may_change(grant)
         result = fn(**arguments)
         outcome = OUTCOME_OK
         return result
@@ -135,23 +146,49 @@ def _run(fn, arguments, record, grant_id):
         logger.warning("MCP tool %s: Close request failed: %s", fn.__name__, e)
         raise ToolError(close_problem(e)) from e
     finally:
-        _record(grant_id, org_id, fn.__name__, arguments.get(record) if record else None,
-                outcome, started)
+        # A tool that creates something says what it was once it's done.
+        about = arguments.get(record) if record else g.get("mcp_created")
+        _record(grant_id, org_id, fn.__name__, about, outcome, started)
 
 
-def _check_rate(grant_id):
+def check_still_allowed():
+    """Check access again right before saving, after waiting on Close."""
+    grant = db.session.get(OAuthGrant, g.mcp_grant.id, populate_existing=True)
+    if not grant.is_live or grant.user.is_suspended:
+        raise ToolRefused("This connection to Robin has ended, so nothing was saved. Connect again.")
+    _check_may_change(grant)
+
+
+def _check_may_change(grant):
+    """Checked on every change, because access can be taken away at any time."""
+    if not current_app.config["MCP_WRITES_ENABLED"]:
+        raise ToolRefused("Robin isn't accepting changes from AI apps right now. "
+                          "The person can make them on Robin's website.")
+    if not grant.includes_write:
+        raise ToolRefused("This connection can only look things up. "
+                          "To allow changes, connect to Robin again and choose read, write and delete.")
+    if not grant.can_write:
+        raise ToolRefused("This person's Robin account is waiting for approval, so they can't make "
+                          "changes yet. Ask a Robin admin on their team to approve them.")
+
+
+def _check_rate(grant_id, changes=False):
     now = time.monotonic()
-    calls = _recent_calls.setdefault(grant_id, deque())
-    while calls and now - calls[0] > 60:
-        calls.popleft()
-    if len(calls) >= CALLS_PER_MINUTE:
-        raise ToolError(
-            f"Robin allows {CALLS_PER_MINUTE} calls a minute. "
-            f"Try again in {int(60 - (now - calls[0])) + 1} seconds.")
-    calls.append(now)
-    if len(_recent_calls) > 1000:
-        for key in [k for k, v in _recent_calls.items() if not v or now - v[-1] > 60]:
-            _recent_calls.pop(key, None)
+    limits = [(_recent_calls, CALLS_PER_MINUTE, "calls")]
+    if changes:
+        limits.append((_recent_changes, CHANGES_PER_MINUTE, "changes"))
+    for recent, limit, what in limits:
+        calls = recent.setdefault(grant_id, deque())
+        while calls and now - calls[0] > 60:
+            calls.popleft()
+        if len(calls) >= limit:
+            raise ToolError(f"Robin allows {limit} {what} a minute. "
+                            f"Try again in {int(60 - (now - calls[0])) + 1} seconds.")
+    for recent, _, _ in limits:
+        recent[grant_id].append(now)
+        if len(recent) > 1000:
+            for key in [k for k, v in recent.items() if not v or now - v[-1] > 60]:
+                recent.pop(key, None)
 
 
 def close_problem(error):

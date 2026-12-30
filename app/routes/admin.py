@@ -120,7 +120,7 @@ def superadmin_organizations():
     organizations = query.order_by(Organization.name).all()
     list_counts = dict(
         db.session.query(LeadList.close_org_id, func.count(LeadList.id))
-        .group_by(LeadList.close_org_id).all()
+        .filter(LeadList.status != "deleted").group_by(LeadList.close_org_id).all()
     )
     return render_template(
         "admin/system_organizations.html",
@@ -305,14 +305,15 @@ def superadmin_toggle_lead_list(lead_list_id):
     the paused window.
     """
     from ..models.lead_list import LeadList, STATUS_ACTIVE, STATUS_PAUSED
-    from ..services.assignment_engine import seed_queue
+    from ..services.assignment_engine import seed_queue, start_from_now
 
-    lead_list = db.session.get(LeadList, lead_list_id)
+    lead_list = db.session.get(LeadList, lead_list_id, with_for_update=True)
     if lead_list is None:
         abort(404)
 
     if lead_list.status == STATUS_PAUSED:
         lead_list.status = STATUS_ACTIVE
+        start_from_now(lead_list)
         resuming = True
     elif lead_list.status == STATUS_ACTIVE:
         lead_list.status = STATUS_PAUSED
@@ -348,7 +349,7 @@ def superadmin_update_lead_list_filter(lead_list_id):
     happened to match the new filter's history.
     """
     from ..models.lead_list import LeadList
-    from ..services.assignment_engine import seed_queue
+    from ..services.assignment_engine import seed_queue, start_from_now
 
     lead_list = db.session.get(LeadList, lead_list_id)
     if lead_list is None:
@@ -371,6 +372,7 @@ def superadmin_update_lead_list_filter(lead_list_id):
         return redirect(url_for("admin.superadmin_lead_list", lead_list_id=lead_list_id))
 
     lead_list.filters_json = parsed
+    start_from_now(lead_list)
     db.session.commit()
 
     logger.warning(

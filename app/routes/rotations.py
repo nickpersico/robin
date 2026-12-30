@@ -44,7 +44,7 @@ def _submitted_group():
 def list_rotations():
     rotations = groups.list_groups(current_user.close_org_id, newest_first=True)
     for r in rotations:
-        r.lead_list_count = r.lead_lists.count()
+        r.lead_list_count = r.current_lead_lists.count()
         r.last_assignment_at = groups.last_assignment_at(r)
     return render_template("rotations/list.html", rotations=rotations)
 
@@ -91,7 +91,7 @@ def create_rotation():
 def view_rotation(rotation_id: int):
     rotation = _get_rotation_or_404(rotation_id)
     member_counts = {m.id: m.assignment_count for m in rotation.members}
-    lead_lists = rotation.lead_lists.order_by("created_at").all()
+    lead_lists = rotation.current_lead_lists.order_by("created_at").all()
     return render_template(
         "rotations/detail.html",
         rotation=rotation,

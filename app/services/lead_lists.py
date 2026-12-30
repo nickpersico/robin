@@ -8,12 +8,13 @@ import json
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import defer, selectinload
 
 from ..extensions import db
-from ..models.lead_list import LeadList, STATUS_ACTIVE, STATUS_PAUSED, TYPE_ONGOING
+from ..models.lead_list import LeadList, STATUS_ACTIVE, STATUS_DELETED, STATUS_PAUSED, TYPE_ONGOING
 from ..models.rotation import Rotation
-from .assignment_engine import _list_org_id, seed_queue
+from .assignment_engine import _list_org_id, seed_queue, start_from_now
 from .errors import ValidationError
 from .groups import list_groups
 
@@ -49,13 +50,17 @@ def list_lead_lists(close_org_id: str, newest_first: bool = False) -> List[LeadL
         # seeded_lead_ids can hold thousands of IDs that only lead checks need.
         .options(selectinload(LeadList.rotation).selectinload(Rotation.members),
                  defer(LeadList.seeded_lead_ids))
-        .filter(LeadList.close_org_id == close_org_id).order_by(order).all())
+        .filter(LeadList.close_org_id == close_org_id, LeadList.status != STATUS_DELETED)
+        .order_by(order).all())
 
 
-def get_lead_list(close_org_id: str, lead_list_id: str) -> Optional[LeadList]:
-    """One Lead List, or None if it doesn't exist or belongs to another org."""
+def get_lead_list(close_org_id: str, lead_list_id: str,
+                  include_deleted: bool = False) -> Optional[LeadList]:
+    """One Lead List, or None if it doesn't exist, was deleted or belongs to another org."""
     lead_list = db.session.get(LeadList, lead_list_id)
     if lead_list is None or _list_org_id(lead_list) != close_org_id:
+        return None
+    if lead_list.status == STATUS_DELETED and not include_deleted:
         return None
     return lead_list
 
@@ -107,18 +112,24 @@ def settings_errors(close_org_id: str, settings: LeadListSettings,
 
 
 def create_lead_list(close_org_id: str, settings: LeadListSettings,
-                     options: CloseOptions) -> LeadList:
-    """Create an active Lead List that acts on leads created from now on."""
+                     options: CloseOptions, start: bool = True) -> LeadList:
+    """
+    Create a Lead List that acts on leads created from now on, or a paused one
+    that waits to be resumed.
+    """
     _check(close_org_id, settings, options)
     lead_list = LeadList(
         close_org_id=close_org_id,
         queue_type=TYPE_ONGOING,
-        status=STATUS_ACTIVE,
+        status=STATUS_ACTIVE if start else STATUS_PAUSED,
     )
     _apply(lead_list, settings, options)
+    if start:
+        start_from_now(lead_list)
     db.session.add(lead_list)
     db.session.commit()
-    seed_queue(lead_list.id)
+    if start:
+        seed_queue(lead_list.id)
     return lead_list
 
 
@@ -128,11 +139,16 @@ def update_lead_list(lead_list: LeadList, settings: LeadListSettings,
     Replace a Lead List's settings. Returns True if the filter changed, in
     which case the list starts again from now.
     """
+    _lock(lead_list)
     _check(_list_org_id(lead_list), settings, options)
+    # Its Group may be turned off below, and lists are found by organization.
+    lead_list.close_org_id = _list_org_id(lead_list)
     filter_changed = json.dumps(settings.filters, sort_keys=True) != json.dumps(
         lead_list.filters_json, sort_keys=True
     )
     _apply(lead_list, settings, options)
+    if filter_changed:
+        start_from_now(lead_list)
     db.session.commit()
     if filter_changed:
         seed_queue(lead_list.id)
@@ -140,6 +156,7 @@ def update_lead_list(lead_list: LeadList, settings: LeadListSettings,
 
 
 def pause_lead_list(lead_list: LeadList) -> None:
+    _lock(lead_list)
     if lead_list.status != STATUS_ACTIVE:
         raise ValidationError("Only an active lead list can be paused.")
     lead_list.status = STATUS_PAUSED
@@ -148,9 +165,11 @@ def pause_lead_list(lead_list: LeadList) -> None:
 
 def resume_lead_list(lead_list: LeadList) -> None:
     """Resume from now: leads that arrived while paused are not acted on."""
+    _lock(lead_list)
     if lead_list.status != STATUS_PAUSED:
         raise ValidationError("Only a paused lead list can be resumed.")
     lead_list.status = STATUS_ACTIVE
+    start_from_now(lead_list)
     db.session.commit()
     seed_queue(lead_list.id)
 
@@ -159,6 +178,24 @@ def delete_lead_list(lead_list: LeadList) -> None:
     """Delete a Lead List and its history."""
     db.session.delete(lead_list)
     db.session.commit()
+
+
+def retire_lead_list(lead_list: LeadList) -> None:
+    """Stop and hide a Lead List for good, but keep its history."""
+    # Its Group may be deleted later, and history is found by organization.
+    lead_list.close_org_id = _list_org_id(lead_list)
+    lead_list.status = STATUS_DELETED
+    db.session.commit()
+
+
+def _lock(lead_list: LeadList) -> None:
+    """Read it again and hold it until saved, so a deleted list can't come back."""
+    try:
+        db.session.refresh(lead_list, with_for_update=True)
+    except InvalidRequestError:
+        raise ValidationError("Someone just deleted this lead list.") from None
+    if lead_list.status == STATUS_DELETED:
+        raise ValidationError("Someone just deleted this lead list.")
 
 
 def _check(close_org_id, settings, options):

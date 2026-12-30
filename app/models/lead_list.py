@@ -20,6 +20,7 @@ STATUS_ACTIVE = "active"        # ongoing / watching for new leads
 STATUS_PAUSED = "paused"        # manually paused
 STATUS_COMPLETED = "completed"  # one_time finished
 STATUS_FAILED = "failed"        # error during run
+STATUS_DELETED = "deleted"      # hidden everywhere, kept for its Activity Log entries
 
 
 class LeadList(db.Model):
@@ -79,6 +80,9 @@ class LeadList(db.Model):
     # Operational state
     status = db.Column(db.String(32), nullable=False, default=STATUS_PENDING)
     last_checked_at = db.Column(db.DateTime, nullable=True)
+    # When it was last created, resumed or given a new filter. Leads created
+    # before this are never acted on. Empty for lists from before this existed.
+    acts_from = db.Column(db.DateTime, nullable=True)
     # Lead IDs that existed at creation — never act on these
     seeded_lead_ids = db.Column(db.JSON, nullable=True, default=list)
 
