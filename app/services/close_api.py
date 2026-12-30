@@ -445,6 +445,48 @@ class CloseClient:
 
         return leads
 
+    def find_leads(self, query: dict, limit: int = 0) -> tuple:
+        """
+        Return ``(how many leads match, the newest few of them)`` in one request.
+        ``limit`` is how many leads to return, 200 at most.
+        """
+        data = self._post("/data/search/", json={
+            "query": query,
+            "_fields": {"lead": ["id", "display_name", "date_created"]},
+            "_limit": max(limit, 1),
+            "results_limit": limit,
+            "include_counts": True,
+            "sort": [{"direction": "desc", "field": {
+                "object_type": "lead", "type": "regular_field", "field_name": "date_created"}}],
+        })
+        total = (data.get("count") or {}).get("total")
+        if not isinstance(total, int):
+            raise CloseAPIError("POST /data/search/ returned no count")
+        return total, data.get("data", [])[:limit]
+
+    def get_smart_view(self, smart_view_id: str) -> dict:
+        return self._get(f"/saved_search/{smart_view_id}/")
+
+    def get_lead_smart_views(self) -> List[dict]:
+        """
+        The Smart Views of leads that this person can see, by name. Close lists
+        1,200 at most: neither its page size nor its skip can go past 600.
+        """
+        found = []
+        for skip in (0, 600):
+            data = self._get("/saved_search/", params={"type": "lead", "_limit": 600, "_skip": skip})
+            page = data.get("data", [])
+            found += [{"id": v["id"], "name": v.get("name") or "",
+                       "depends_on_viewer": bool(v.get("is_user_dependent"))}
+                      for v in page if v.get("type") == "lead"]
+            if not data.get("has_more"):
+                break
+        return sorted(found, key=lambda v: v["name"].lower())
+
+    def get_names(self, path: str) -> dict:
+        """``{id: name}`` for one of Close's settings lists, such as /status/lead/."""
+        return {item["id"]: item["name"] for item in self._get(path).get("data", [])}
+
     def assign_lead(self, lead_id: str, custom_field_id: str, user_id: str) -> dict:
         """
         Write a user ID into a custom field on a lead.
